@@ -52,7 +52,10 @@ void hadc_lease_prepare_for_promotion(hadc_lease_t *l)
     else
         return;
 
-    if (l->t2_at_utc > 0 && l->t1_at_utc > l->t2_at_utc)
+    /* Only clamp to a T2 that is still ahead. In the REBIND window T2 has
+     * already elapsed; clamping to it would drag T1 back into the past and
+     * turn the intended 5 s renewal delay into an immediate renew. */
+    if (l->t2_at_utc > now && l->t1_at_utc > l->t2_at_utc)
         l->t1_at_utc = l->t2_at_utc;
     if (l->t3_at_utc > 0 && l->t2_at_utc > 0 && l->t2_at_utc > l->t3_at_utc)
         l->t2_at_utc = l->t3_at_utc;

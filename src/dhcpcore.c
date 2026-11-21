@@ -164,6 +164,7 @@ int hadc_dhcpcore_init(hadc_ctx_t *ctx, const hadc_dhcp_callbacks_t *cb, void *a
 
 static int g_core_live;    /* core inited once; never re-inited */
 static bool g_core_dhcp_started; /* dhcp_core_start() completed successfully */
+static bool g_core_timerfd_seeded; /* ctx->core_timerfd sentinel set before first lazy create */
 static int g_running;       /* fds + timerfd registered with the loop */
 static int g_core_fds[CORE_FDS_MAX];
 static int g_n_core_fds;
@@ -261,7 +262,14 @@ int hadc_dhcpcore_start(hadc_ctx_t *ctx)
     }
 
     /* Timerfd is created here (not inside the one-time core init) so a failed
-     * creation can be retried without re-initializing the DHCP core. */
+     * creation can be retried without re-initializing the DHCP core. g_ctx is
+     * zero-initialized, so seed the -1 sentinel before the first check: leaving
+     * it at 0 would register stdin as the core timer (epoll rejects fd 0), the
+     * timeouts would never run, and a resumed lease would never be renewed. */
+    if (!g_core_timerfd_seeded) {
+        ctx->core_timerfd = -1;
+        g_core_timerfd_seeded = true;
+    }
     if (ctx->core_timerfd < 0) {
         ctx->core_timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
         if (ctx->core_timerfd < 0) {
@@ -352,9 +360,17 @@ int hadc_dhcpcore_restart(hadc_ctx_t *ctx)
         snprintf(g_lease_db, sizeof(g_lease_db), "%s", ctx->conf.lease_file);
 
     int n = dhcp_core_get_fds(fds, CORE_FDS_MAX);
-    for (int i = 0; i < n; i++)
-        if (hadc_loop_add(ctx, fds[i], core_fd_ready, HADC_FD_ERR_DROP) == 0 && g_n_core_fds < CORE_FDS_MAX)
+    for (int i = 0; i < n; i++) {
+        if (hadc_loop_add(ctx, fds[i], core_fd_ready, HADC_FD_ERR_DROP) != 0) {
+            hadc_err("dhcpcore: epoll register fd %d failed on restart", fds[i]);
+            for (int j = 0; j < g_n_core_fds; j++)
+                hadc_loop_del(ctx, g_core_fds[j]);
+            g_n_core_fds = 0;
+            return -1;
+        }
+        if (g_n_core_fds < CORE_FDS_MAX)
             g_core_fds[g_n_core_fds++] = fds[i];
+    }
     core_arm_timer(ctx);
 
     if (refused) {

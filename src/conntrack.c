@@ -2488,7 +2488,10 @@ static void *conntrack_thread_main(void *arg)
                 /* The snapshot was partial: never end it (a slave would prune
                  * on incomplete data), but release each peer's snapshot_active
                  * so need_resync can start a fresh dump. Leaving it set would
-                 * wedge the peer forever: no SNAPSHOT_END, no new dump. */
+                 * wedge the peer forever: no SNAPSHOT_END, no new dump.
+                 * Notify before clearing: notify_snapshot_abort() skips peers
+                 * whose snapshot_active is already false. */
+                notify_snapshot_abort(ct);
                 for (size_t i = 0; i < ct->n_peers; i++) {
                     hadc_ct_peer_t *p = &ct->peers[i];
                     if (p->snapshot_active) {
@@ -2497,7 +2500,6 @@ static void *conntrack_thread_main(void *arg)
                         ct->st.resync_count++;
                     }
                 }
-                notify_snapshot_abort(ct); /* tell the peer to leave snapshot state now */
                 ct->dump_event_count = 0;
                 ct->dump_event_overflow = false;
                 ct->dump_failed = true; /* suppress SNAPSHOT_END: the dump was partial */

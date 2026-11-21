@@ -469,7 +469,10 @@ static void cb_lease_update(void *arg, const hadc_lease_t *lease)
 
         hadc_cluster_lock();
         ctx->lease = *lease;
-        ctx->lease.retention_active = retention;
+        /* A core lease update means the engine holds a live lease. Startup
+         * retention is daemon-side only, so the core emits no RETAINED-EXIT to
+         * clear it; never carry that flag onto a BOUND/RENEW/REBIND lease. */
+        ctx->lease.retention_active = retention && lease->state == HADC_LEASE_RETAINED;
         hadc_cluster_unlock();
         {
             uint32_t t1, t3;
@@ -1481,7 +1484,15 @@ int main(int argc, char **argv)
                 if (e != NULL && (e->flags & HADC_FD_ERR_DROP)) {
                     if (e->cb)
                         e->cb(ctx, fd);
-                    hadc_loop_del(ctx, fd);
+                    /* An owner that cannot recover deregisters and closes the
+                     * fd itself (loop_del then fails). If it is still here, the
+                     * callback only saw EAGAIN on EPOLLERR and left it open:
+                     * drop and close it, and let the ctl layer schedule a new
+                     * listener instead of leaving a stale ctl_fd behind. */
+                    if (hadc_loop_del(ctx, fd) == 0) {
+                        close(fd);
+                        hadc_ctl_on_fd_drop(ctx, fd);
+                    }
                     continue;
                 }
             }

@@ -366,6 +366,17 @@ static void handle_command(hadc_ctx_t *ctx, const char *line, int reply_fd, int 
     }
 }
 
+/* The main loop force-dropped an erroring fd that the callback left open
+ * (accept4 returned EAGAIN on EPOLLERR). Make sure a dead control listener is
+ * recreated rather than left as a stale fd number with no retry timer. */
+void hadc_ctl_on_fd_drop(hadc_ctx_t *ctx, int fd)
+{
+    if (ctx->ctl_fd == fd) {
+        ctx->ctl_fd = -1;
+        g_ctl_retry_at_ms = hadc_now_ms() + 1000;
+    }
+}
+
 static void ctl_ready(hadc_ctx_t *ctx, int fd)
 {
     /* Linux does not inherit O_NONBLOCK from a nonblocking listener through
@@ -417,6 +428,13 @@ static void ctl_ready(hadc_ctx_t *ctx, int fd)
 int hadc_ctl_init(hadc_ctx_t *ctx)
 {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
+
+    /* Free slots are marked by fd < 0. g_pending is static, so without this
+     * every slot starts at fd 0 and ctl_pending_add() never finds a free one;
+     * hadc_ctl_step() would also treat fd 0 as a live compare reply. */
+    for (size_t i = 0; i < CTL_PENDING_MAX; i++)
+        g_pending[i].fd = -1;
+
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%.*s", (int)sizeof(addr.sun_path) - 1,
              ctx->conf.ctl_socket);
 

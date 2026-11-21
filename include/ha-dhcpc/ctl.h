@@ -19,6 +19,9 @@
 
 int hadc_ctl_init(hadc_ctx_t *ctx);  /* bind + register with event loop */
 int hadc_ctl_step(hadc_ctx_t *ctx);  /* pump socket; nonblocking */
+/* Main loop force-dropped an erroring fd the callback left open; schedule a new
+ * listener if it was the control socket. */
+void hadc_ctl_on_fd_drop(hadc_ctx_t *ctx, int fd);
 
 /* Move the control socket after a reload changed ctl_socket; 0 when unchanged
  * (then nothing is touched). */

@@ -62,22 +62,32 @@ static void reroute(hadc_ctx_t *ctx, const char *reason)
 static void validate_retained_lease(hadc_ctx_t *ctx)
 {
     hadc_desired_t desired;
+    bool expired;
 
     if (!ctx->lease.retention_active || ctx->role != HADC_ROLE_MASTER ||
         ctx->lease.state != HADC_LEASE_RETAINED || ctx->lease.address.s_addr == 0)
         return;
 
-    hadc_info("gwping: gateway validated; promoting retained lease to BOUND");
-    hadc_cluster_lock();
-    ctx->lease.retention_active = false;
-    ctx->lease.state = HADC_LEASE_BOUND;
-    hadc_cluster_unlock();
+    /* A gateway echo reply proves L3 reachability, not lease validity. Keep
+     * the last-known-good configuration applied, but never claim BOUND for a
+     * lease whose T3 has passed: that would advertise stale timers as live. */
+    expired = ctx->lease.t3_at_utc > 0 &&
+              (long long)(hadc_now_ms() / 1000) >= ctx->lease.t3_at_utc;
+    if (!expired) {
+        hadc_info("gwping: gateway validated; promoting retained lease to BOUND");
+        hadc_cluster_lock();
+        ctx->lease.retention_active = false;
+        ctx->lease.state = HADC_LEASE_BOUND;
+        hadc_cluster_unlock();
+        ctx->acked_version = ctx->lease.version;
+        hadc_cluster_push_state(ctx, &ctx->lease);
+        hadc_persist_save(ctx);
+    } else {
+        hadc_dbg("gwping: gateway validated but lease expired; keeping retention");
+    }
     hadc_executor_desired(ctx, &ctx->lease, &desired);
-    hadc_executor_apply(ctx, &desired, "RETAINED-EXIT");
+    hadc_executor_apply(ctx, &desired, expired ? "RETAINED-KEEP" : "RETAINED-EXIT");
     hadc_routing_reconcile(ctx, "gwping-validated");
-    ctx->acked_version = ctx->lease.version;
-    hadc_cluster_push_state(ctx, &ctx->lease);
-    hadc_persist_save(ctx);
 }
 
 static void ping_ready(hadc_ctx_t *ctx, int fd)
