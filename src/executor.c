@@ -1531,8 +1531,8 @@ static bool neigh_holds(struct nl_cache *ncache, int ifindex,
 }
 
 /* Is (dst,plen,gw) one of the routes the executor promised? */
-static bool promised_route(const hadc_desired_t *d, const struct in_addr *dst,
-                           unsigned plen, const struct in_addr *gw)
+static bool promised_route_one(const hadc_desired_t *d, const struct in_addr *dst,
+                               unsigned plen, const struct in_addr *gw)
 {
     if (!d)
         return false;
@@ -1560,6 +1560,16 @@ static bool promised_route(const hadc_desired_t *d, const struct in_addr *dst,
     return false;
 }
 
+/* A route still owned by the predecessor is not a manual addition: a failed
+ * non-fatal delete may leave it in the kernel until a later reconcile. */
+static bool promised_route(const hadc_desired_t *d, const hadc_desired_t *prev,
+                           const struct in_addr *dst, unsigned plen,
+                           const struct in_addr *gw)
+{
+    return promised_route_one(d, dst, plen, gw) ||
+           promised_route_one(prev, dst, plen, gw);
+}
+
 static bool manual_known(const struct in_addr *dst, unsigned plen,
                          const struct in_addr *gw, size_t *idx)
 {
@@ -1584,6 +1594,7 @@ static void manual_route_log(const char *what, const struct in_addr *dst,
 
 struct manual_scan {
     const hadc_desired_t *d;
+    const hadc_desired_t *prev;
     bool seen[HADC_MANUAL_ROUTE_MAX];
     bool resolved[HADC_MANUAL_ROUTE_MAX]; /* still present, but now ours */
 };
@@ -1615,7 +1626,7 @@ static void manual_scan_cb(struct nl_object *obj, void *p)
 
     size_t idx = 0;
     bool known = manual_known(&d4, plen, &gw4, &idx);
-    if (promised_route(s->d, &d4, plen, &gw4) ||
+    if (promised_route(s->d, s->prev, &d4, plen, &gw4) ||
         hadc_routing_route_owned(&d4, plen, &gw4)) {
         /* Still in the kernel, just no longer foreign: mark it resolved so it
          * leaves the manual list without a false "removed" event. */
@@ -1641,13 +1652,15 @@ static void manual_scan_cb(struct nl_object *obj, void *p)
 /* Compare the live main table against everything we promised (executor plus
  * OSPF-learned routes). Record new foreign routes and report their later
  * removal; never delete them. */
-static void check_manual_routes_locked(struct nl_cache *rcache, const hadc_desired_t *d)
+static void check_manual_routes_locked(struct nl_cache *rcache, const hadc_desired_t *d,
+                                       const hadc_desired_t *prev)
 {
     if (!rcache)
         return;
     struct manual_scan s;
     memset(&s, 0, sizeof(s));
     s.d = d;
+    s.prev = prev;
     nl_cache_foreach(rcache, manual_scan_cb, &s);
     for (size_t i = 0; i < g_n_manual; ) {
         if (!s.seen[i]) {
@@ -1675,6 +1688,7 @@ static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d,
     struct nl_cache *lcache = NULL, *acache = NULL, *rcache = NULL, *ncache = NULL;
     struct rtnl_link *link = NULL;
     int drift = 0;
+    bool can_check = false; /* interface resolved: safe to classify live routes */
 
     if (!g_sk)
         return -1;
@@ -1688,6 +1702,7 @@ static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d,
         drift = -1;
         goto out;
     }
+    can_check = true;
     {
         int ifindex = rtnl_link_get_ifindex(link);
         bool up = rtnl_link_get_flags(link) & IFF_UP;
@@ -1772,7 +1787,8 @@ static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d,
 out:
     /* Drift verification also accounts for routes nobody promised: log their
      * appearance and later disappearance (never delete them). */
-    check_manual_routes_locked(rcache, d);
+    if (can_check)
+        check_manual_routes_locked(rcache, d, prev);
     if (link)
         rtnl_link_put(link);
     nl_cache_drop(&lcache);
@@ -1795,7 +1811,7 @@ void hadc_executor_verify_routes(const char *reason)
         return;
     }
     if (g_sk && hadc_nl_alloc_caches(g_sk, NULL, NULL, &rcache, NULL) == 0 && rcache) {
-        check_manual_routes_locked(rcache, g_applied_valid ? &g_applied : NULL);
+        check_manual_routes_locked(rcache, g_applied_valid ? &g_applied : NULL, NULL);
         if (reason)
             hadc_dbg("executor: route drift check done (%s)", reason);
         nl_cache_drop(&rcache);
@@ -1991,6 +2007,7 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
     int ifindex, fatal = 0, ar = 0;
     bool steer_cleanup_failed = false;
     bool stale_addr_removed = false;
+    bool mutated = false; /* an apply was actually attempted (past early checks) */
 
     if (!g_sk) {
         hadc_err("executor: netlink socket not open");
@@ -2023,6 +2040,7 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
         goto out;
     }
     ifindex = rtnl_link_get_ifindex(link);
+    mutated = true;
 
     if (desired->link_state == 1 && !(rtnl_link_get_flags(link) & IFF_UP)) {
         if ((ar = nl_link_set_state(g_sk, ifindex, true)) < 0)
@@ -2434,10 +2452,11 @@ out:
         apply_disable_ipv6(ctx);
         apply_rp_filter(ctx);
     }
-    /* Post-change drift check: the promise was committed up front, so verify
-     * the live kernel against it and report anything still diverged. This also
-     * records routes that were added or removed by hand. */
-    {
+    /* Post-change drift check: only meaningful if an apply was attempted. An
+     * early fatal exit (cache dump / interface missing) made no change, so
+     * comparing an unapplied desired would report bogus drift and clobber the
+     * last good verification result. */
+    if (mutated) {
         int v = verify_desired(ctx, desired, prev);
         g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
         if (v > 0)
@@ -2447,15 +2466,13 @@ out:
             hadc_warn("executor: post-change drift check could not read live state "
                       "(reason=%s)", reason);
     }
-    /* A fatal apply did not finish. Roll the promise back so the drift monitor
-     * retries the failed work with the right predecessor — e.g. steering-route
-     * cleanup, which is only attempted while prev->steer_via is still set. */
-    if (fatal) {
-        if (prev)
-            g_applied = prev_storage;
-        else
-            g_applied_valid = false;
-    }
+    /* A fatal apply did not finish. With a predecessor, roll the promise back
+     * so the drift monitor retries the failed work with the right state (e.g.
+     * steering cleanup, only attempted while prev->steer_via is set). On a
+     * fatal first apply there is nothing to roll back to: keep the promise so
+     * reconcile_now() still detects the divergence and retries the apply. */
+    if (fatal && prev)
+        g_applied = prev_storage;
     rtnl_link_put(link); /* get_by_name returned a new reference */
     nl_cache_drop(&lcache);
     nl_cache_drop(&acache);

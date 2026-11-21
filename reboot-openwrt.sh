@@ -104,7 +104,18 @@ ts=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)
 CAP_DIR="$PWD/reboot-captures/${ts}-port${PORT}-${CURRENT_MASTER}"
 mkdir -p "$tmpdir" "$CAP_DIR/analysis"
 cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT INT TERM
+on_signal() {
+	echo "interrupted; cleaning up remote monitors and temporary files" >&2
+	for h in $CAP_HOSTS $ALL_HOSTS; do
+		ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$h" \
+			"killall tcpdump 2>/dev/null || true; killall conntrack 2>/dev/null || true; rm -f /tmp/ha-reboot-${ts}-${PORT}-${h}-*" \
+			>/dev/null 2>&1 || true
+	done
+	cleanup
+	exit 130
+}
+trap cleanup EXIT
+trap on_signal INT TERM
 
 FETCH_OK=1
 
@@ -257,6 +268,15 @@ analysis_stop_fetch() {
 	for h in $CAP_HOSTS $ALL_HOSTS; do
 		ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$h" "killall tcpdump 2>/dev/null || true; killall conntrack 2>/dev/null || true" >/dev/null 2>&1 || true
 	done
+	if [ "$FETCH_OK" -eq 1 ]; then
+		for h in $ALL_HOSTS; do
+			ssh -n -o BatchMode=yes -o ConnectTimeout=5 "root@$h" \
+				"rm -f /tmp/ha-reboot-${ts}-${PORT}-${h}-*" </dev/null >/dev/null 2>&1 || true
+		done
+		echo "  saved: $CAP_DIR (remote artifacts cleaned)"
+	else
+		echo "  remote /tmp/ha-reboot-${ts}-${PORT}-* preserved for diagnosis" >&2
+	fi
 }
 
 capture_start
@@ -289,9 +309,32 @@ if [ "$BASELINE_COUNT" -eq 0 ]; then
 fi
 
 echo "== reboot $CURRENT_MASTER =="
+BOOT_ID_BEFORE=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$CURRENT_MASTER" \
+	'cat /proc/sys/kernel/random/boot_id 2>/dev/null' 2>/dev/null || true)
 # `reboot` closes the ssh session; ignore the resulting ssh error.
 timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$CURRENT_MASTER" "reboot" >/dev/null 2>&1 || true
 echo "reboot command sent"
+
+# Confirm the node actually went away before waiting for it to return. Without
+# this, the still-running old daemon answers ctl status and is mistaken for a
+# successful reboot.
+echo "waiting for $CURRENT_MASTER to go down..."
+down=0
+down_deadline=$(( $(date +%s) + 60 ))
+while [ "$(date +%s)" -le "$down_deadline" ]; do
+	if ! ssh -o BatchMode=yes -o ConnectTimeout=3 "root@$CURRENT_MASTER" true >/dev/null 2>&1; then
+		down=1
+		echo "$CURRENT_MASTER is down"
+		break
+	fi
+	sleep 1
+done
+if [ "$down" -ne 1 ]; then
+	echo "error: $CURRENT_MASTER stayed reachable after the reboot command" >&2
+	capture_stop
+	analysis_stop_fetch
+	exit 1
+fi
 
 echo "waiting for $CURRENT_MASTER to come back (up to ${BOOT_TIMEOUT}s)..."
 deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
@@ -307,6 +350,14 @@ while [ "$(date +%s)" -le "$deadline" ]; do
 done
 if [ "$back" -ne 1 ]; then
 	echo "error: $CURRENT_MASTER did not come back within ${BOOT_TIMEOUT}s" >&2
+	capture_stop
+	analysis_stop_fetch
+	exit 1
+fi
+BOOT_ID_AFTER=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$CURRENT_MASTER" \
+	'cat /proc/sys/kernel/random/boot_id 2>/dev/null' 2>/dev/null || true)
+if [ -n "$BOOT_ID_BEFORE" ] && [ -n "$BOOT_ID_AFTER" ] && [ "$BOOT_ID_BEFORE" = "$BOOT_ID_AFTER" ]; then
+	echo "error: $CURRENT_MASTER boot id unchanged; it did not actually reboot" >&2
 	capture_stop
 	analysis_stop_fetch
 	exit 1
@@ -366,11 +417,10 @@ if [ "$BASELINE_COUNT" -gt 0 ] && [ "$RECHECK" -gt 0 ]; then
 	while [ "$i" -lt "$RECHECK" ]; do
 		i=$((i+1))
 		wnow=$(date '+%H:%M:%S' 2>/dev/null || echo now)
+		# The new master owns the served (NAT'd) flows after the handoff. A
+		# lingering replica on a slave is not a preserved connection.
 		all_tuples="$tmpdir/recheck.$i.tuples"
-		: >"$all_tuples"
-		for h in $ALL_HOSTS; do
-			ct_established "$h" | sed '/^$/d' | ct_tuples >>"$all_tuples"
-		done
+		ct_established "$NEW_MASTER" | sed '/^$/d' | ct_tuples >"$all_tuples"
 		sort -u -o "$all_tuples" "$all_tuples"
 		while IFS= read -r t; do
 			[ -n "$t" ] || continue
@@ -393,9 +443,19 @@ EVENT_HITS="$tmpdir/event.disconnects"
 if [ "$BASELINE_COUNT" -gt 0 ]; then
 	while IFS=' ' read -r _tag1 opair _tag2 rpair; do
 		[ -n "$opair" ] || continue
-		o_sp=${opair#*:}; o_sp=${o_sp%%->*}; o_dp=${opair#*->}; o_dp=${o_dp#*:}
-		r_sp=${rpair#*:}; r_sp=${r_sp%%->*}; r_dp=${rpair#*->}; r_dp=${r_dp#*:}
-		pat="sport=${o_sp}[[:space:]]+dport=${o_dp}|sport=${r_sp}[[:space:]]+dport=${r_dp}"
+		# Match the whole tuple (addresses and ports), not just the port pair:
+		# an unrelated connection reusing the same ports must not fail the run.
+		o_src=${opair%%:*}
+		o_rest=${opair#*:}; o_sp=${o_rest%%->*}
+		o_after=${opair#*->}; o_dst=${o_after%%:*}; o_dp=${o_after#*:}
+		r_src=${rpair%%:*}
+		r_rest=${rpair#*:}; r_sp=${r_rest%%->*}
+		r_after=${rpair#*->}; r_dst=${r_after%%:*}; r_dp=${r_after#*:}
+		o_src_re=$(printf '%s' "$o_src" | sed 's/\./\\./g')
+		o_dst_re=$(printf '%s' "$o_dst" | sed 's/\./\\./g')
+		r_src_re=$(printf '%s' "$r_src" | sed 's/\./\\./g')
+		r_dst_re=$(printf '%s' "$r_dst" | sed 's/\./\\./g')
+		pat="src=${o_src_re}[[:space:]]+dst=${o_dst_re}[[:space:]]+sport=${o_sp}[[:space:]]+dport=${o_dp}|src=${r_src_re}[[:space:]]+dst=${r_dst_re}[[:space:]]+sport=${r_sp}[[:space:]]+dport=${r_dp}"
 		for ef in "$CAP_DIR"/analysis/*-events.log; do
 			[ -f "$ef" ] || continue
 			case "$(basename "$ef")" in
@@ -411,11 +471,16 @@ if [ "$BASELINE_COUNT" -gt 0 ]; then
 fi
 
 echo "captures: $CAP_DIR"
-if [ "$FETCH_OK" -ne 1 ]; then
+DIAGNOSTICS_OK=$FETCH_OK
+if [ "$DIAGNOSTICS_OK" -ne 1 ]; then
 	echo "warning: some captures/analysis artifacts could not be fetched (see warnings above)" >&2
 fi
 
 ok=1
+# Missing diagnostics are not a benign warning: a missing new-master status or
+# event log would silently weaken the checks below. The rebooted node's own
+# artifacts are optional and do not clear FETCH_OK.
+[ "$DIAGNOSTICS_OK" -eq 1 ] || ok=0
 if [ -f "$CAP_DIR/analysis/${NEW_MASTER}-post.status.json" ]; then
 	origin_state=$(python3 -c 'import json,sys
 try:
@@ -430,14 +495,9 @@ fi
 
 if [ "$BASELINE_COUNT" -gt 0 ]; then
 	still_missing="$tmpdir/still_missing.tuples"; : >"$still_missing"
-	while IFS= read -r t; do
-		[ -n "$t" ] || continue
-		found=0
-		for h in $ALL_HOSTS; do
-			if grep -Fqx "$t" "$tmpdir/post.$h.tuples" 2>/dev/null; then found=1; break; fi
-		done
-		[ "$found" -eq 1 ] || printf '%s\n' "$t" >>"$still_missing"
-	done <"$BASELINE_TUPLES"
+	# Require the flows on the new master, not just anywhere in the cluster:
+	# a slave-only survivor would be a false pass.
+	comm -23 "$BASELINE_TUPLES" "$tmpdir/post.$NEW_MASTER.tuples" >"$still_missing" || true
 	miss_count=$(wc -l <"$still_missing" | tr -d ' ')
 	if [ "$miss_count" -eq 0 ]; then
 		echo "validation: all $BASELINE_COUNT baseline established port-$PORT tuple(s) still present after reboot"
