@@ -1978,6 +1978,9 @@ int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired, const ch
         int v = verify_desired(ctx, desired, g_applied_valid ? &g_applied : NULL);
         g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
         if (v == 0) {
+            /* Live state now matches the promise, so any earlier apply failure
+             * is resolved: keep the status hash honest. */
+            g_applied_ok = true;
             hadc_dbg("executor: desired state already applied (no delta, reason=%s)",
                 reason);
             hadc_maint_unlock();

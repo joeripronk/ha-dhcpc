@@ -313,7 +313,13 @@ static int get_str(json_t *o, const char *key, char *dst, size_t dstsz, bool req
         snprintf(g_errbuf, sizeof(g_errbuf), "%s: %s must be a string", what, key);
         return -1;
     }
-    snprintf(dst, dstsz, "%s", json_string_value(v));
+    const char *s = json_string_value(v);
+    if (strlen(s) >= dstsz) {
+        snprintf(g_errbuf, sizeof(g_errbuf), "%s: %s is too long (max %zu chars)",
+                 what, key, dstsz - 1);
+        return -1;
+    }
+    snprintf(dst, dstsz, "%s", s);
     return 0;
 }
 

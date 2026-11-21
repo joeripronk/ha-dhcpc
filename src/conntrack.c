@@ -2024,7 +2024,9 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct->rx_snapshot_active = false;
             ct->compare_in_progress = false;
             ct->compare_requested = false;
-            p->need_resync = true;
+            /* need_resync is read by master-side replication; the slave's
+             * resync path uses slave_resync_requested. */
+            ct->slave_resync_requested = true;
             hadc_dbg("conntrack: snapshot aborted by %s; will request resync", p->id);
         }
         return;

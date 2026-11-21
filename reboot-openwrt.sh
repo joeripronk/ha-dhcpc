@@ -498,7 +498,8 @@ ok=1
 if [ -f "$CAP_DIR/analysis/${NEW_MASTER}-post.status.json" ]; then
 	origin_state=$(python3 -c 'import json,sys
 try:
- print(json.load(sys.stdin).get("conntrack_sync",{}).get("originating",""))
+ v=json.load(sys.stdin).get("conntrack_sync",{}).get("originating","")
+ print("true" if v is True else ("false" if v is False else str(v).lower()))
 except Exception:
  print("")' <"$CAP_DIR/analysis/${NEW_MASTER}-post.status.json" 2>/dev/null || true)
 	echo "post status ($NEW_MASTER): conntrack_sync originating=${origin_state:-unknown}"

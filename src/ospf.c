@@ -73,6 +73,7 @@ typedef enum {
 typedef struct {
     char name[HADC_IFNAME_MAX];
     unsigned ifindex;
+    unsigned joined_ifindex; /* interface last joined to the AllSPFRouters group */
     struct in_addr addr;
     struct in_addr mask;
     struct in_addr network;
@@ -124,6 +125,8 @@ typedef struct {
     uint32_t dd_last_recv_seq;
     bool dd_master;
     bool dd_last_sent_init;
+    bool dd_needs_headers; /* first header-bearing DBD from master still expected */
+    size_t dd_tx_offset; /* next LSDB index to advertise in a DBD page */
     time_t last_dbdesc_sent;
     time_t last_lsreq_sent;
     uint8_t last_dbd[OSPF_MTU];
@@ -236,6 +239,7 @@ static void u32_to_rid(uint32_t v, char *out, size_t outlen)
     inet_ntop(AF_INET, &a, out, outlen);
 }
 
+static int join_multicast(int fd, unsigned ifindex);
 static void ospf_drain_rx_locked(void);
 static void ospf_tick_locked(void);
 static void *ospf_thread_main(void *arg);
@@ -254,14 +258,29 @@ static void refresh_ifaces(hadc_ctx_t *ctx)
         ospf_if_t *oi = &g_ospf.ifaces[g_ospf.n_ifaces];
         memset(oi, 0, sizeof(*oi));
         snprintf(oi->name, sizeof(oi->name), "%s", ctx->conf.ospf.interfaces[i]);
+        /* Always resolve the index: a deleted/recreated interface can keep its
+         * name but change ifindex, and reusing the stale index blackholes
+         * hellos/floods. Preserve the joined index for membership handling. */
+        unsigned joined = 0;
         for (size_t j = 0; j < n_prev; j++) {
-            if (prev[j].name[0] && strcmp(prev[j].name, oi->name) == 0 && prev[j].ifindex != 0) {
-                oi->ifindex = prev[j].ifindex;
+            if (prev[j].name[0] && strcmp(prev[j].name, oi->name) == 0) {
+                joined = prev[j].joined_ifindex;
                 break;
             }
         }
-        if (!oi->ifindex)
-            oi->ifindex = if_nametoindex(oi->name);
+        oi->joined_ifindex = joined;
+        oi->ifindex = if_nametoindex(oi->name);
+        if (oi->ifindex && oi->ifindex != joined && g_ospf.fd >= 0) {
+            if (joined) {
+                struct ip_mreqn drop;
+                memset(&drop, 0, sizeof(drop));
+                inet_pton(AF_INET, OSPF_ALLSPFROUTERS, &drop.imr_multiaddr);
+                drop.imr_ifindex = (int)joined;
+                (void)setsockopt(g_ospf.fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &drop, sizeof(drop));
+            }
+            if (join_multicast(g_ospf.fd, oi->ifindex) == 0)
+                oi->joined_ifindex = oi->ifindex;
+        }
         if (oi->ifindex)
             g_ospf.n_ifaces++;
     }
@@ -417,8 +436,10 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
 
     refresh_ifaces(ctx);
     for (size_t i = 0; i < g_ospf.n_ifaces; i++) {
-        if (g_ospf.ifaces[i].ifindex)
-            join_multicast(g_ospf.fd, g_ospf.ifaces[i].ifindex);
+        if (g_ospf.ifaces[i].ifindex &&
+            g_ospf.ifaces[i].joined_ifindex != g_ospf.ifaces[i].ifindex &&
+            join_multicast(g_ospf.fd, g_ospf.ifaces[i].ifindex) == 0)
+            g_ospf.ifaces[i].joined_ifindex = g_ospf.ifaces[i].ifindex;
         {
             char abuf[INET_ADDRSTRLEN];
             hadc_info("ospf: interface %s idx=%u addr=%s (router-id %s)",
@@ -502,23 +523,43 @@ typedef struct {
     uint64_t auth;
 } __attribute__((packed)) ospf_hdr_t;
 
-static void apply_auth(ospf_hdr_t *h, hadc_ctx_t *ctx, const uint8_t *pkt, size_t len)
+/* RFC 2328 excludes the 64-bit Authentication field (header bytes 16..23)
+ * from the OSPF checksum. With plaintext auth the field is filled only after
+ * the checksum is computed over the two surrounding segments. */
+static uint16_t ospf_checksum_no_auth(const uint8_t *buf, size_t len)
 {
-    (void)pkt; (void)len;
-    h->autype = 0;
+    uint32_t sum = 0;
+    for (size_t i = 0; i + 1 < 16; i += 2) {
+        uint16_t w;
+        memcpy(&w, buf + i, sizeof(w));
+        sum += w;
+    }
+    for (size_t i = 24; i + 1 < len; i += 2) {
+        uint16_t w;
+        memcpy(&w, buf + i, sizeof(w));
+        sum += w;
+    }
+    if (len & 1)
+        sum += buf[len - 1];
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static void finalize_ospf_packet(uint8_t *buf, size_t len, ospf_hdr_t *h)
+{
+    hadc_ctx_t *ctx = g_ospf.ctx;
+    bool plaintext = ctx && ctx->conf.ospf.auth.type == 1;
+    h->autype = htons(plaintext ? 1 : 0);
     h->auth = 0;
-    if (!ctx)
-        return;
-    if (ctx->conf.ospf.auth.type == 1) { /* plaintext (8 bytes) */
-        h->autype = htons(1);
+    h->checksum = 0;
+    h->checksum = plaintext ? ospf_checksum_no_auth(buf, len)
+                            : hadc_checksum_host(buf, len);
+    if (plaintext) {
         uint8_t key[8] = {0};
         size_t klen = strnlen(ctx->conf.ospf.auth.key, sizeof(key));
         memcpy(key, ctx->conf.ospf.auth.key, klen);
-        memcpy(&h->auth, key, 8);
-    } else if (ctx->conf.ospf.auth.type == 2) {
-        /* MD5 auth not implemented; fall back to none but log? handled elsewhere */
-        h->autype = 0;
-        h->auth = 0;
+        memcpy(&h->auth, key, 8); /* excluded from the checksum above */
     }
 }
 
@@ -753,6 +794,8 @@ static void nbr_reset_exchange(ospf_neighbor_t *n)
     n->last_dbd_len = 0;
     n->last_dbd_has_headers = false;
     n->dd_last_recv_seq = 0;
+    n->dd_needs_headers = false;
+    n->dd_tx_offset = 0;
 }
 
 static void nbr_lsrx_add(ospf_neighbor_t *n, const ospf_lsa_hdr_t *h)
@@ -844,9 +887,7 @@ static void build_lsack(const ospf_lsa_hdr_t *hdrs, size_t count, uint8_t *buf, 
         off += sizeof(ospf_lsa_hdr_t);
     }
     h->length = htons((uint16_t)off);
-    apply_auth(h, g_ospf.ctx, buf, off);
-    h->checksum = 0;
-    h->checksum = hadc_checksum_host(buf, off);
+    finalize_ospf_packet(buf, off, h);
     *outlen = off;
 }
 
@@ -908,9 +949,7 @@ static int build_lsupdate(uint8_t *buf, size_t *outlen, bool self_only,
     uint32_t nl = htonl(nlsas);
     memcpy(buf + sizeof(*h), &nl, 4);
     h->length = htons((uint16_t)off);
-    apply_auth(h, g_ospf.ctx, buf, off);
-    h->checksum = 0;
-    h->checksum = hadc_checksum_host(buf, off);
+    finalize_ospf_packet(buf, off, h);
     *outlen = off;
     return more;
 }
@@ -994,9 +1033,7 @@ static size_t flush_lsas_maxage_adv(uint32_t adv_net)
         ((ospf_lsa_hdr_t *)lp)->age = htons(OSPF_LSA_MAXAGE); /* seq: last instance */
         lsa_checksum(lp, l);
         oh->length = htons((uint16_t)plen);
-        apply_auth(oh, g_ospf.ctx, pkt, plen);
-        oh->checksum = 0;
-        oh->checksum = hadc_checksum_host(pkt, plen);
+        finalize_ospf_packet(pkt, plen, oh);
         for (size_t k = 0; k < OSPF_MAX_NEIGHBORS; k++) {
             if (g_ospf.nbrs[k].in_use && g_ospf.nbrs[k].state >= NSTATE_2WAY)
                 send_to(g_ospf.nbrs[k].ip, g_ospf.nbrs[k].ifindex, pkt, plen);
@@ -1065,9 +1102,7 @@ static void build_hello(uint8_t *buf, size_t *outlen, ospf_if_t *iface)
         off += 4;
     }
     h->length = htons((uint16_t)off);
-    apply_auth(h, g_ospf.ctx, buf, off);
-    h->checksum = 0;
-    h->checksum = hadc_checksum_host(buf, off);
+    finalize_ospf_packet(buf, off, h);
     *outlen = off;
 }
 
@@ -1131,7 +1166,10 @@ typedef struct {
     uint32_t seq;
 } __attribute__((packed)) ospf_dbdesc_t;
 
-static void build_dbdesc(uint8_t *buf, size_t *outlen, uint8_t flags, uint32_t seq, bool include_headers)
+/* Build one DBD page. `offset` is advanced to the next LSDB index; `more`
+ * reports whether another page is needed (and drives the M flag). */
+static void build_dbdesc(uint8_t *buf, size_t *outlen, uint8_t flags, uint32_t seq,
+                         bool include_headers, size_t *offset, bool *more)
 {
     memset(buf, 0, OSPF_MTU);
     ospf_hdr_t *h = (ospf_hdr_t *)buf;
@@ -1142,20 +1180,26 @@ static void build_dbdesc(uint8_t *buf, size_t *outlen, uint8_t flags, uint32_t s
     h->area_id = htonl(OSPF_AREA_BACKBONE);
     dd->mtu = htons(0);
     dd->options = 0x02; /* E */
-    dd->flags = flags;
     dd->seq = htonl(seq);
     size_t off = sizeof(*h) + sizeof(*dd);
+    bool remaining = false;
     if (include_headers) {
-        for (size_t i = 0; i < g_ospf.n_lsas && off + sizeof(ospf_lsa_hdr_t) <= OSPF_MTU; i++) {
+        for (size_t i = *offset; i < g_ospf.n_lsas && off + sizeof(ospf_lsa_hdr_t) <= OSPF_MTU; i++) {
             if (!g_ospf.lsdb[i].valid) continue;
             memcpy(buf + off, &g_ospf.lsdb[i].hdr, sizeof(ospf_lsa_hdr_t));
             off += sizeof(ospf_lsa_hdr_t);
+            *offset = i + 1;
         }
+        for (size_t i = *offset; i < g_ospf.n_lsas; i++)
+            if (g_ospf.lsdb[i].valid) { remaining = true; break; }
+        if (remaining)
+            flags |= OSPF_DD_FLAG_M;
     }
+    dd->flags = flags;
+    if (more)
+        *more = remaining;
     h->length = htons((uint16_t)off);
-    apply_auth(h, g_ospf.ctx, buf, off);
-    h->checksum = 0;
-    h->checksum = hadc_checksum_host(buf, off);
+    finalize_ospf_packet(buf, off, h);
     *outlen = off;
 }
 
@@ -1163,10 +1207,11 @@ static void build_dbdesc(uint8_t *buf, size_t *outlen, uint8_t flags, uint32_t s
 static void nbr_send_dbdesc(ospf_neighbor_t *n, uint8_t flags, uint32_t seq, bool include_headers)
 {
     uint8_t out[OSPF_MTU]; size_t olen = 0;
-    build_dbdesc(out, &olen, flags, seq, include_headers);
+    bool more = false;
+    build_dbdesc(out, &olen, flags, seq, include_headers, &n->dd_tx_offset, &more);
     send_to(n->ip, n->ifindex, out, olen);
     n->last_dbdesc_sent = time(NULL);
-    n->last_dbd_flags = flags;
+    n->last_dbd_flags = out[sizeof(ospf_hdr_t) + offsetof(ospf_dbdesc_t, flags)];
     n->last_dbd_has_headers = include_headers;
     n->last_dbd_len = olen;
     memcpy(n->last_dbd, out, olen);
@@ -1203,8 +1248,7 @@ static void nbr_send_lsreq(ospf_neighbor_t *n)
     if (!nreq)
         return;
     oh->length = htons((uint16_t)ooff);
-    apply_auth(oh, g_ospf.ctx, out, ooff);
-    oh->checksum = 0; oh->checksum = hadc_checksum_host(out, ooff);
+    finalize_ospf_packet(out, ooff, oh);
     send_to(n->ip, n->ifindex, out, ooff);
     n->last_lsreq_sent = now;
     {
@@ -1293,15 +1337,8 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
             n->state = NSTATE_EXSTART;
             n->dd_seq = (uint32_t)time(NULL);
             n->dd_master = (g_ospf.router_id > n->router_id);
-            uint8_t out[OSPF_MTU]; size_t olen = 0;
-            uint8_t flags = OSPF_DD_FLAG_I | OSPF_DD_FLAG_M | OSPF_DD_FLAG_MS;
-            build_dbdesc(out, &olen, flags, n->dd_seq, false);
-            send_to(n->ip, n->ifindex, out, olen);
-            n->last_dbdesc_sent = time(NULL);
-            n->last_dbd_flags = flags;
-            n->last_dbd_has_headers = false;
-            n->last_dbd_len = olen;
-            memcpy(n->last_dbd, out, olen);
+            nbr_send_dbdesc(n, OSPF_DD_FLAG_I | OSPF_DD_FLAG_M | OSPF_DD_FLAG_MS,
+                            n->dd_seq, false);
         }
     } else {
         nbr_reset_exchange(n);
@@ -1494,9 +1531,7 @@ static void handle_lsreq(const uint8_t *pkt, size_t len, struct in_addr src, osp
             uint32_t nl = htonl(nlsas);
             memcpy(out + sizeof(ospf_hdr_t), &nl, 4);
             oh->length = htons((uint16_t)ooff);
-            apply_auth(oh, g_ospf.ctx, out, ooff);
-            oh->checksum = 0;
-            oh->checksum = hadc_checksum_host(out, ooff);
+            finalize_ospf_packet(out, ooff, oh);
             if (iface && iface->ifindex)
                 send_to(src, iface->ifindex, out, ooff);
             else
@@ -1541,6 +1576,9 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
         n->dd_master = false;
         n->dd_seq = seq;
         n->dd_last_recv_seq = seq;
+        /* The master replies with its own header-bearing DBD at this same
+         * sequence: accept it once even though the seq looks like a duplicate. */
+        n->dd_needs_headers = true;
         send_lsreq_missing(n, pkt, len);
         nbr_send_dbdesc(n, 0, seq, true);
         if (!nbr_has_lsreq(n)) {
@@ -1583,9 +1621,13 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
     }
 
     if (n->state == NSTATE_EXCHANGE || n->state == NSTATE_LOADING) {
-        /* duplicate: retransmit on timer, not per packet */
-        if (seq == n->dd_last_recv_seq)
+        /* duplicate: retransmit on timer, not per packet. The first DBD after
+         * the initial exchange carries the master's LSA headers at the same
+         * sequence the slave just echoed; accept it once so its LSDB is synced
+         * from DBD instead of waiting for a slow periodic flood. */
+        if (seq == n->dd_last_recv_seq && !n->dd_needs_headers)
             return;
+        n->dd_needs_headers = false;
 
         send_lsreq_missing(n, pkt, len);
         n->dd_last_recv_seq = seq;
@@ -1970,8 +2012,7 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
                 lsa_checksum(lp, l);
                 size_t plen = sizeof(ospf_hdr_t) + 4 + l;
                 oh->length = htons((uint16_t)plen);
-                apply_auth(oh, g_ospf.ctx, pkt, plen);
-                oh->checksum = 0; oh->checksum = hadc_checksum_host(pkt, plen);
+                finalize_ospf_packet(pkt, plen, oh);
                 for (size_t k = 0; k < OSPF_MAX_NEIGHBORS; k++) {
                     if (g_ospf.nbrs[k].in_use && g_ospf.nbrs[k].state >= NSTATE_2WAY)
                         send_to(g_ospf.nbrs[k].ip, g_ospf.nbrs[k].ifindex, pkt, plen);
@@ -2094,8 +2135,7 @@ static void ospf_tick_locked(void)
                 lsa_checksum(pkt + sizeof(*oh) + 4, l);
                 size_t plen = sizeof(*oh) + 4 + l;
                 oh->length = htons((uint16_t)plen);
-                apply_auth(oh, g_ospf.ctx, pkt, plen);
-                oh->checksum = 0; oh->checksum = hadc_checksum_host(pkt, plen);
+                finalize_ospf_packet(pkt, plen, oh);
                 send_to(n->ip, n->ifindex, pkt, plen);
                 n->ls_rxmt[r].last_sent = now;
             }

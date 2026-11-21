@@ -524,6 +524,9 @@ static void cb_lease_update(void *arg, const hadc_lease_t *lease)
         hadc_executor_desired(ctx, &ctx->lease, &rd);
         hadc_executor_apply(ctx, &rd, "ROUTING-RECONCILE");
     }
+    /* Refresh the conntrack worker's lease snapshot: an ordinary BOUND/RENEW/
+     * REBIND can change the served address and flow classification must follow. */
+    hadc_conntrack_notify_lease(ctx);
     hadc_cluster_push_state(ctx, &ctx->lease); /* master-only (plan §4) */
     hadc_persist_save(ctx);
 }

@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "ha-dhcpc/cluster.h"
+#include "ha-dhcpc/conntrack.h"
 #include "ha-dhcpc/dhcpcore.h"
 #include "ha-dhcpc/executor.h"
 #include "ha-dhcpc/ipv4.h"
@@ -944,6 +945,9 @@ static void slave_adopt_and_ack(hadc_ctx_t *ctx, const hadc_msg_t *msg, json_t *
     ctx->lease = msg->lease;
     ctx->lease.version = msg->lease_version;
     HB_UNLOCK(ctx);
+    /* Refresh the conntrack worker's owned-address snapshot: the lease IP may
+     * have changed, and flow classification must not use the old one. */
+    hadc_conntrack_notify_lease(ctx);
     hadc_maint_lock();
     if (vip_neighs)
         parse_vip_neighs(vip_neighs, ctx);

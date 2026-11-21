@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "ha-dhcpc/config.h"
+#include "ha-dhcpc/conntrack.h"
 #include "ha-dhcpc/executor.h"
 #include "ha-dhcpc/lease.h"
 #include "ha-dhcpc/persist.h"
@@ -50,6 +51,11 @@ int hadc_dhcpcore_write_lease_file(hadc_ctx_t *ctx, const hadc_lease_t *lease)
 {
     (void)ctx; (void)lease;
     return 0;
+}
+
+void hadc_conntrack_notify_lease(hadc_ctx_t *ctx)
+{
+    (void)ctx;
 }
 
 int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired,

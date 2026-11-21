@@ -33,7 +33,9 @@ static void core_arm_timer(hadc_ctx_t *ctx)
     long ms = dhcp_core_next_timeout_ms();
     struct itimerspec its = { 0 };
 
-    if (ms <= 0)
+    if (ms < 0)
+        ms = 60000; /* no pending timeouts: slow safety wakeup, not a 1ms busy loop */
+    else if (ms == 0)
         ms = 1; /* already expired: fire on the next loop tick */
     its.it_value.tv_sec = ms / 1000;
     its.it_value.tv_nsec = (long)(ms % 1000) * 1000000L;
@@ -161,6 +163,7 @@ int hadc_dhcpcore_init(hadc_ctx_t *ctx, const hadc_dhcp_callbacks_t *cb, void *a
 }
 
 static int g_core_live;    /* core inited once; never re-inited */
+static bool g_core_dhcp_started; /* dhcp_core_start() completed successfully */
 static int g_running;       /* fds + timerfd registered with the loop */
 static int g_core_fds[CORE_FDS_MAX];
 static int g_n_core_fds;
@@ -198,7 +201,7 @@ int hadc_dhcpcore_start(hadc_ctx_t *ctx)
 
     g_ctx = ctx;
 
-    if (!g_core_live) {
+    if (!g_core_dhcp_started) {
         /* Options the daemon's lease summary needs must be declared in the
          * core's config or ISC storage rules drop them from the lease. */
         size_t n = snprintf(conf, sizeof(conf),
@@ -238,15 +241,10 @@ int hadc_dhcpcore_start(hadc_ctx_t *ctx)
             hadc_err("dhcpcore: core start failed");
             return -1;
         }
+        g_core_dhcp_started = true; /* never call dhcp_core_start twice */
         snprintf(g_lease_db, sizeof(g_lease_db), "%s", ctx->conf.lease_file);
         for (size_t i = 0; i < ctx->conf.dhcp.n_request_options; i++)
             dhcp_core_add_requested_option(ctx->conf.dhcp.request_options[i]);
-        ctx->core_timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-        if (ctx->core_timerfd < 0) {
-            hadc_err("dhcpcore: timerfd failed");
-            return -1;
-        }
-        g_core_live = 1;
     } else if (!g_running) {
         /* Re-promotion after a demotion: the core kept its lease but its
          * timeouts froze while it was not being pumped. Cancel them, advance
@@ -261,6 +259,17 @@ int hadc_dhcpcore_start(hadc_ctx_t *ctx)
                           ctx->conf.interface);
         }
     }
+
+    /* Timerfd is created here (not inside the one-time core init) so a failed
+     * creation can be retried without re-initializing the DHCP core. */
+    if (ctx->core_timerfd < 0) {
+        ctx->core_timerfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (ctx->core_timerfd < 0) {
+            hadc_err("dhcpcore: timerfd failed");
+            return -1;
+        }
+    }
+    g_core_live = 1;
 
     if (hadc_loop_add(ctx, ctx->core_timerfd, core_timer_ready, 0) != 0) {
         hadc_err("dhcpcore: core timer setup failed");
