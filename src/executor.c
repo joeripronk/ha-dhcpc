@@ -449,6 +449,7 @@ static hadc_desired_t g_applied;
 static hadc_desired_t g_nft_installed;
 static bool g_nft_valid;
 static bool g_applied_valid;
+static bool g_applied_ok; /* last apply completed without a fatal error */
 
 struct addr_match {
     int ifindex;
@@ -1944,7 +1945,7 @@ json_t *hadc_executor_status(void)
     char hash[65] = "";
 
     hadc_maint_lock();
-    if (g_applied_valid) {
+    if (g_applied_valid && g_applied_ok) {
         for (size_t i = 0; i < 32; i++)
             snprintf(hash + i * 2, 3, "%02x", g_applied.config_hash[i]);
     }
@@ -2006,11 +2007,13 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
         prev_storage = g_applied;
     int ifindex, fatal = 0, ar = 0;
     bool steer_cleanup_failed = false;
+    bool steer_add_failed = false;
     bool stale_addr_removed = false;
     bool mutated = false; /* an apply was actually attempted (past early checks) */
 
     if (!g_sk) {
         hadc_err("executor: netlink socket not open");
+        g_applied_ok = false;
         return -1;
     }
 
@@ -2370,9 +2373,11 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
                 hadc_ipv4_format(*split[i], dstbuf, sizeof(dstbuf));
                 if (find_prefix_route(rcache, split[i], 1, &desired->steer_via))
                     continue;
-                if ((ar = nl_route_add_prefix(g_sk, split[i], 1, &desired->steer_via)) < 0)
+                if ((ar = nl_route_add_prefix(g_sk, split[i], 1, &desired->steer_via)) < 0) {
                     hadc_warn("executor: adding steering route %s/1 via %s failed: %s",
                         dstbuf, viabuf, nl_geterror(ar));
+                    steer_add_failed = true;
+                }
                 else
                     hadc_info("executor: added steering route %s/1 via %s (reason=%s)",
                         dstbuf, viabuf, reason);
@@ -2384,9 +2389,11 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
                 if (find_prefix_route(rcache, &vips[i].net, vips[i].plen, &desired->steer_via))
                     continue;
                 if ((ar = nl_route_add_prefix(g_sk, &vips[i].net, vips[i].plen,
-                        &desired->steer_via)) < 0)
+                        &desired->steer_via)) < 0) {
                     hadc_warn("executor: adding steering route %s/%u via %s failed: %s",
                         dstbuf, vips[i].plen, viabuf, nl_geterror(ar));
+                    steer_add_failed = true;
+                }
                 else
                     hadc_info("executor: added steering route %s/%u via %s (reason=%s)",
                         dstbuf, vips[i].plen, viabuf, reason);
@@ -2466,6 +2473,7 @@ out:
             hadc_warn("executor: post-change drift check could not read live state "
                       "(reason=%s)", reason);
     }
+    g_applied_ok = (!fatal && !steer_add_failed);
     /* A fatal apply did not finish. With a predecessor, roll the promise back
      * so the drift monitor retries the failed work with the right state (e.g.
      * steering cleanup, only attempted while prev->steer_via is set). On a
@@ -2477,7 +2485,10 @@ out:
     nl_cache_drop(&lcache);
     nl_cache_drop(&acache);
     nl_cache_drop(&rcache);
-    return fatal;
+    /* Report a steering-route install failure even though other resources were
+     * applied: callers (handoff takeover ack) must not claim steering is ready
+     * when a split route could not be installed. */
+    return fatal ? fatal : (steer_add_failed ? -1 : 0);
 }
 
 /* Gratuitous ARP: an ARP request with sender and target both set to the VIP,

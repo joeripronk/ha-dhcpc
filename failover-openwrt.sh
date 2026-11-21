@@ -141,7 +141,18 @@ ts=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo now)
 CAP_DIR="$PWD/failover-captures/${ts}-port${PORT}-${CURRENT_MASTER}-to-${TARGET}"
 mkdir -p "$tmpdir" "$CAP_DIR/analysis"
 cleanup() { rm -rf "$tmpdir"; }
-trap cleanup EXIT INT TERM
+on_signal() {
+	echo "interrupted; cleaning up remote monitors and temporary files" >&2
+	for h in $CAP_HOSTS $ALL_HOSTS; do
+		ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$h" \
+			"killall tcpdump 2>/dev/null || true; killall conntrack 2>/dev/null || true; rm -f /tmp/ha-failover-${ts}-${PORT}-${h}-*" \
+			>/dev/null 2>&1 || true
+	done
+	cleanup
+	exit 130
+}
+trap cleanup EXIT
+trap on_signal INT TERM
 
 FETCH_OK=1
 
@@ -272,7 +283,7 @@ analysis_stop_fetch() {
 		done
 	done
 	if [ -f "$tmpdir/analysis.files" ]; then
-		while IFS=' ' read -r h kind a b; do
+		while IFS=' ' read -r h kind a _unused; do
 			[ -n "$h" ] || continue
 			case "$kind" in
 			pre|post)
@@ -403,11 +414,10 @@ if [ "$BASELINE_COUNT" -gt 0 ] && [ "$RECHECK" -gt 0 ]; then
 	while [ "$i" -lt "$RECHECK" ]; do
 		i=$((i+1))
 		wnow=$(date '+%H:%M:%S' 2>/dev/null || echo now)
+		# After convergence the new master owns the served flows. A lingering
+		# replica on a slave is not a preserved connection.
 		all_tuples="$tmpdir/recheck.$i.tuples"
-		: >"$all_tuples"
-		for h in $ALL_HOSTS; do
-			ct_established "$h" | sed '/^$/d' | ct_tuples >>"$all_tuples"
-		done
+		ct_established "$TARGET" | sed '/^$/d' | ct_tuples >"$all_tuples"
 		sort -u -o "$all_tuples" "$all_tuples"
 		while IFS= read -r t; do
 			[ -n "$t" ] || continue
@@ -432,9 +442,19 @@ EVENT_HITS="$tmpdir/event.disconnects"
 if [ "$BASELINE_COUNT" -gt 0 ]; then
 	while IFS=' ' read -r _tag1 opair _tag2 rpair; do
 		[ -n "$opair" ] || continue
-		o_sp=${opair#*:}; o_sp=${o_sp%%->*}; o_dp=${opair#*->}; o_dp=${o_dp#*:}
-		r_sp=${rpair#*:}; r_sp=${r_sp%%->*}; r_dp=${rpair#*->}; r_dp=${r_dp#*:}
-		pat="sport=${o_sp}[[:space:]]+dport=${o_dp}|sport=${r_sp}[[:space:]]+dport=${r_dp}"
+		# Match the whole tuple: an unrelated connection reusing the port pair
+		# must not be counted as a disconnect.
+		o_src=${opair%%:*}
+		o_rest=${opair#*:}; o_sp=${o_rest%%->*}
+		o_after=${opair#*->}; o_dst=${o_after%%:*}; o_dp=${o_after#*:}
+		r_src=${rpair%%:*}
+		r_rest=${rpair#*:}; r_sp=${r_rest%%->*}
+		r_after=${rpair#*->}; r_dst=${r_after%%:*}; r_dp=${r_after#*:}
+		o_src_re=$(printf '%s' "$o_src" | sed 's/\./\\./g')
+		o_dst_re=$(printf '%s' "$o_dst" | sed 's/\./\\./g')
+		r_src_re=$(printf '%s' "$r_src" | sed 's/\./\\./g')
+		r_dst_re=$(printf '%s' "$r_dst" | sed 's/\./\\./g')
+		pat="src=${o_src_re}[[:space:]]+dst=${o_dst_re}[[:space:]]+sport=${o_sp}[[:space:]]+dport=${o_dp}|src=${r_src_re}[[:space:]]+dst=${r_dst_re}[[:space:]]+sport=${r_sp}[[:space:]]+dport=${r_dp}"
 		for ef in "$CAP_DIR"/analysis/*-events.log; do
 			[ -f "$ef" ] || continue
 			# The demoting node destroys its own conntrack entries during the
@@ -455,13 +475,25 @@ if [ "$BASELINE_COUNT" -gt 0 ]; then
 fi
 
 echo "captures: $CAP_DIR"
-if [ "$FETCH_OK" -ne 1 ]; then
+DIAGNOSTICS_OK=$FETCH_OK
+if [ "$DIAGNOSTICS_OK" -ne 1 ]; then
 	echo "warning: some captures/analysis artifacts could not be fetched; see warnings above and preserved remote files" >&2
 fi
 ok=1
+# Missing diagnostics are not benign: a missing status/event log would silently
+# weaken the checks below.
+[ "$DIAGNOSTICS_OK" -eq 1 ] || ok=0
 if [ -f "$CAP_DIR/analysis/${TARGET}-post.status.json" ]; then
-	origin_state=$(cluster_json_field originating <"$CAP_DIR/analysis/${TARGET}-post.status.json" 2>/dev/null || true)
-	replica_state=$(cluster_json_field replica <"$CAP_DIR/analysis/${TARGET}-post.status.json" 2>/dev/null || true)
+	origin_state=$(python3 -c 'import json,sys
+try:
+ print(json.load(sys.stdin).get("conntrack_sync",{}).get("originating",""))
+except Exception:
+ print("")' <"$CAP_DIR/analysis/${TARGET}-post.status.json" 2>/dev/null || true)
+	replica_state=$(python3 -c 'import json,sys
+try:
+ print(json.load(sys.stdin).get("conntrack_sync",{}).get("replica",""))
+except Exception:
+ print("")' <"$CAP_DIR/analysis/${TARGET}-post.status.json" 2>/dev/null || true)
 	echo "post status (from $TARGET-post.status.json, may be truncated): conntrack_sync originating=${origin_state:-unknown} replica=${replica_state:-unknown}"
 	case "$origin_state" in
 		false)
@@ -472,17 +504,10 @@ if [ -f "$CAP_DIR/analysis/${TARGET}-post.status.json" ]; then
 fi
 
 if [ "$BASELINE_COUNT" -gt 0 ]; then
-	missing="$tmpdir/missing.tuples"
-	comm -23 "$BASELINE_TUPLES" "$tmpdir/post.$TARGET.tuples" >"$missing" || true
-	still_missing="$tmpdir/still_missing.tuples"; : >"$still_missing"
-	while IFS= read -r t; do
-		[ -n "$t" ] || continue
-		found=0
-		for h in $ALL_HOSTS; do
-			if grep -Fqx "$t" "$tmpdir/post.$h.tuples" 2>/dev/null; then found=1; break; fi
-		done
-		[ "$found" -eq 1 ] || printf '%s\n' "$t" >>"$still_missing"
-	done <"$missing"
+	# Only the new master serves these flows; presence on a slave would be a
+	# replica, not a preserved connection.
+	still_missing="$tmpdir/still_missing.tuples"
+	comm -23 "$BASELINE_TUPLES" "$tmpdir/post.$TARGET.tuples" >"$still_missing" || true
 	miss_count=$(wc -l <"$still_missing" | tr -d ' ')
 	if [ "$miss_count" -eq 0 ]; then
 		echo "validation: all $BASELINE_COUNT baseline established port-$PORT tuple(s) still present after failover"

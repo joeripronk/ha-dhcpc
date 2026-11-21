@@ -311,6 +311,12 @@ fi
 echo "== reboot $CURRENT_MASTER =="
 BOOT_ID_BEFORE=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$CURRENT_MASTER" \
 	'cat /proc/sys/kernel/random/boot_id 2>/dev/null' 2>/dev/null || true)
+if [ -z "$BOOT_ID_BEFORE" ]; then
+	echo "error: cannot read boot id on $CURRENT_MASTER; unable to verify a real reboot" >&2
+	capture_stop
+	analysis_stop_fetch
+	exit 1
+fi
 # `reboot` closes the ssh session; ignore the resulting ssh error.
 timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$CURRENT_MASTER" "reboot" >/dev/null 2>&1 || true
 echo "reboot command sent"
@@ -320,12 +326,20 @@ echo "reboot command sent"
 # successful reboot.
 echo "waiting for $CURRENT_MASTER to go down..."
 down=0
+strikes=0
 down_deadline=$(( $(date +%s) + 60 ))
 while [ "$(date +%s)" -le "$down_deadline" ]; do
-	if ! ssh -o BatchMode=yes -o ConnectTimeout=3 "root@$CURRENT_MASTER" true >/dev/null 2>&1; then
-		down=1
-		echo "$CURRENT_MASTER is down"
-		break
+	# Two consecutive failures: a single ssh hiccup must not be mistaken for
+	# a reboot (the boot-id check below is the authoritative confirmation).
+	if ssh -o BatchMode=yes -o ConnectTimeout=3 "root@$CURRENT_MASTER" true >/dev/null 2>&1; then
+		strikes=0
+	else
+		strikes=$((strikes + 1))
+		if [ "$strikes" -ge 2 ]; then
+			down=1
+			echo "$CURRENT_MASTER is down"
+			break
+		fi
 	fi
 	sleep 1
 done
@@ -356,8 +370,8 @@ if [ "$back" -ne 1 ]; then
 fi
 BOOT_ID_AFTER=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$CURRENT_MASTER" \
 	'cat /proc/sys/kernel/random/boot_id 2>/dev/null' 2>/dev/null || true)
-if [ -n "$BOOT_ID_BEFORE" ] && [ -n "$BOOT_ID_AFTER" ] && [ "$BOOT_ID_BEFORE" = "$BOOT_ID_AFTER" ]; then
-	echo "error: $CURRENT_MASTER boot id unchanged; it did not actually reboot" >&2
+if [ -z "$BOOT_ID_AFTER" ] || [ "$BOOT_ID_BEFORE" = "$BOOT_ID_AFTER" ]; then
+	echo "error: $CURRENT_MASTER boot id missing or unchanged; it did not actually reboot" >&2
 	capture_stop
 	analysis_stop_fetch
 	exit 1

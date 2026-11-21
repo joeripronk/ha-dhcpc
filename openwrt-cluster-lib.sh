@@ -62,7 +62,10 @@ cluster_find_master() {
 		fi
 	done
 	if [ -n "$unreachable" ]; then
-		echo "status: unreachable/no-status: $unreachable" >&2
+		# A node we cannot query might itself be master: treating the single
+		# reachable master as proven can deploy into a split brain.
+		echo "graceful-restart: cannot confirm unique master; unreachable/no-status: $unreachable" >&2
+		return 1
 	fi
 	case "$masters" in
 	"")

@@ -164,7 +164,15 @@ bool hadc_route_forwarding(const hadc_ctx_t *ctx)
 
 void hadc_cluster_broadcast_graceful(hadc_ctx_t *ctx)
 {
-    if (ctx->udp_fd < 0)
+    /* Called from the main loop and the maintenance worker; snapshot the
+     * heartbeat-protected fields before sending. */
+    HB_LOCK(ctx);
+    int fd = ctx->udp_fd;
+    uint64_t until = ctx->graceful_restart_until_ms;
+    uint64_t lease_version = ctx->lease.version;
+    hadc_role_t role = ctx->role;
+    HB_UNLOCK(ctx);
+    if (fd < 0)
         return;
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         const hadc_member_t *m = &ctx->conf.members[i];
@@ -172,14 +180,14 @@ void hadc_cluster_broadcast_graceful(hadc_ctx_t *ctx)
             continue;
         json_t *msg = json_pack("{s:s, s:s, s:s, s:I, s:I}", "type", HADC_MSG_GRACEFUL,
                                 "origin", ctx->conf.self, "master_id",
-                                ctx->conf.designated_master, "lease_version",
-                                (json_int_t)ctx->lease.version, "graceful_restart_until_ms",
-                                (json_int_t)ctx->graceful_restart_until_ms);
+                                 ctx->conf.designated_master, "lease_version",
+                                 (json_int_t)lease_version, "graceful_restart_until_ms",
+                                 (json_int_t)until);
         if (!msg)
             continue;
         json_object_set_new(msg, "conf_sha256", json_string(ctx->conf.sha256));
         json_object_set_new(msg, "ts_ms", json_integer((json_int_t)hadc_realtime_ms()));
-        json_object_set_new(msg, "role", json_string(hadc_role_name(ctx->role)));
+        json_object_set_new(msg, "role", json_string(hadc_role_name(role)));
         struct sockaddr_in to = { .sin_family = AF_INET,
                                   .sin_port = htons(ctx->conf.cluster.port),
                                   .sin_addr = m->sync_address };
@@ -1588,25 +1596,34 @@ static void preempt_check(hadc_ctx_t *ctx)
  * On change, persist and push state so members hold it before a failover. */
 void hadc_cluster_gateway_mac_refresh(hadc_ctx_t *ctx)
 {
-    if (ctx->role != HADC_ROLE_MASTER || ctx->lease.gateway.s_addr == 0)
+    /* Runs on the maintenance worker; snapshot the fields the main loop also
+     * writes under hb_lock before doing the (slow) netlink observation. */
+    HB_LOCK(ctx);
+    bool is_master = (ctx->role == HADC_ROLE_MASTER);
+    hadc_lease_t lease_snap = ctx->lease;
+    bool standalone = (ctx->conf.n_members == 0);
+    HB_UNLOCK(ctx);
+    if (!is_master || lease_snap.gateway.s_addr == 0)
         return;
     uint8_t mac[HADC_MAC_LEN];
     if (hadc_executor_observe_gw_mac(ctx, mac) != 0)
         return;
-    if (ctx->lease.gw_mac_valid && hadc_mac_equal(ctx->lease.gw_mac, mac))
+    if (lease_snap.gw_mac_valid && hadc_mac_equal(lease_snap.gw_mac, mac))
         return;
+    HB_LOCK(ctx);
     memcpy(ctx->lease.gw_mac, mac, sizeof(mac));
     ctx->lease.gw_mac_valid = true;
-    bool standalone = (ctx->conf.n_members == 0);
+    lease_snap = ctx->lease;
+    HB_UNLOCK(ctx);
     {
         char gwbuf[INET_ADDRSTRLEN];
         hadc_info("cluster: gateway %s lladdr %02x:%02x:%02x:%02x:%02x:%02x cached%s",
-                  hadc_ipv4_format(ctx->lease.gateway, gwbuf, sizeof(gwbuf)), mac[0], mac[1], mac[2], mac[3],
+                  hadc_ipv4_format(lease_snap.gateway, gwbuf, sizeof(gwbuf)), mac[0], mac[1], mac[2], mac[3],
                   mac[4], mac[5], standalone ? "" : "; pushing state");
     }
     hadc_persist_save(ctx);
     if (!standalone)
-        hadc_cluster_push_state(ctx, &ctx->lease);
+        hadc_cluster_push_state(ctx, &lease_snap);
 }
 
 /* Periodic graceful-restart keepalive/expiry handling. The active window is
@@ -1614,7 +1631,10 @@ void hadc_cluster_gateway_mac_refresh(hadc_ctx_t *ctx)
  * tick; expiry is detected and persisted once. */
 void hadc_cluster_graceful_keepalive(hadc_ctx_t *ctx)
 {
-    if (!ctx->graceful_restart_until_ms)
+    HB_LOCK(ctx);
+    uint64_t until = ctx->graceful_restart_until_ms;
+    HB_UNLOCK(ctx);
+    if (!until)
         return;
     if (!hadc_cluster_graceful_active(ctx)) {
         /* expired: lazily cleared above; persist once */

@@ -58,6 +58,7 @@ done
 # state file: the default moved next to the config (plan §3/§6); move a legacy
 # one over when the node has not written its new one yet.
 if [ ! -f "$CONF_DIR/state.json" ] && [ -f /var/lib/ha-dhcpc/state.json ]; then
+	changed=1
 	run "mv /var/lib/ha-dhcpc/state.json $CONF_DIR/state.json"
 fi
 if ! cmp -s "$SRC_DIR/$UNIT" "/etc/systemd/system/$UNIT"; then
