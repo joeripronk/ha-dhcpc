@@ -1676,6 +1676,12 @@ static void ospf_drain_rx_locked(void)
 static void expire_neighbors(void)
 {
     time_t now = time(NULL);
+    /* A graceful restart must not move the LSDB. The restarting peer's
+     * adjacency drops here, but flushing its LSAs with MaxAge would withdraw
+     * the routes learned from it (locally via remove_lsa_at and across the
+     * area via the flood). The cluster heartbeat fast-failure path applies the
+     * same guard (cluster.c); keep the OSPF dead-timer path consistent. */
+    bool graceful = hadc_cluster_graceful_active(g_ospf.ctx);
     for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
         ospf_neighbor_t *n = &g_ospf.nbrs[i];
         if (!n->in_use)
@@ -1689,7 +1695,9 @@ static void expire_neighbors(void)
             nbr_reset_exchange(n);
             n->in_use = false;
             n->state = NSTATE_DOWN;
-            if (flush) /* standard: flush a dead neighbor's LSAs (we were adjacent) */
+            /* Standard: flush a dead neighbor's LSAs (we were adjacent). Skip
+             * during a graceful restart so the LSDB and its routes stay put. */
+            if (flush && !graceful)
                 flush_lsas_maxage_adv(adv);
         }
     }

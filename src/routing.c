@@ -287,7 +287,6 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
 {
     struct ifaddrs *ifas = NULL;
 
-    (void)ctx;
     if (!g_rs.accept_default_route && strcmp(g_rs.backend, "stub") == 0) {
         /* even if not accepting default, still allow non-default prefix install? accept flag
          * controls default route acceptance; learned non-default prefixes are installed as
@@ -315,26 +314,32 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     if (ifas)
         freeifaddrs(ifas);
 
-    /* remove stale installed routes not desired (or changed nexthop) */
-    for (size_t i = 0; i < g_rs.n_installed; ) {
-        bool keep = false;
-        for (size_t j = 0; j < nwant; j++) {
-            if (g_rs.installed[i].prefix.s_addr == want[j].prefix.s_addr &&
-                g_rs.installed[i].prefixlen == want[j].prefixlen &&
-                g_rs.installed[i].nexthop.s_addr == want[j].nexthop.s_addr) {
-                keep = true;
-                want[j].valid = false; /* already present */
-                break;
+    /* Remove stale installed routes not desired (or changed nexthop). During a
+     * graceful restart keep everything installed: a restarting peer's adjacency
+     * briefly drops to Init, its nexthop cannot be resolved, and the resulting
+     * smaller want[] would otherwise withdraw routes that must survive the
+     * restart. Newly wanted routes are still installed below. */
+    if (!hadc_cluster_graceful_active(ctx)) {
+        for (size_t i = 0; i < g_rs.n_installed; ) {
+            bool keep = false;
+            for (size_t j = 0; j < nwant; j++) {
+                if (g_rs.installed[i].prefix.s_addr == want[j].prefix.s_addr &&
+                    g_rs.installed[i].prefixlen == want[j].prefixlen &&
+                    g_rs.installed[i].nexthop.s_addr == want[j].nexthop.s_addr) {
+                    keep = true;
+                    want[j].valid = false; /* already present */
+                    break;
+                }
             }
+            if (keep) { i++; continue; }
+            rtmsg_send(RTM_DELROUTE, NLM_F_ACK, g_rs.installed[i].prefix,
+                       g_rs.installed[i].prefixlen, g_rs.installed[i].nexthop);
+            char p[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &g_rs.installed[i].prefix, p, sizeof(p));
+            inet_ntop(AF_INET, &g_rs.installed[i].nexthop, gw, sizeof(gw));
+            hadc_dbg("routing: removed learned route %s/%u via %s", p, g_rs.installed[i].prefixlen, gw);
+            g_rs.installed[i] = g_rs.installed[--g_rs.n_installed];
         }
-        if (keep) { i++; continue; }
-        rtmsg_send(RTM_DELROUTE, NLM_F_ACK, g_rs.installed[i].prefix,
-                   g_rs.installed[i].prefixlen, g_rs.installed[i].nexthop);
-        char p[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &g_rs.installed[i].prefix, p, sizeof(p));
-        inet_ntop(AF_INET, &g_rs.installed[i].nexthop, gw, sizeof(gw));
-        hadc_dbg("routing: removed learned route %s/%u via %s", p, g_rs.installed[i].prefixlen, gw);
-        g_rs.installed[i] = g_rs.installed[--g_rs.n_installed];
     }
 
     for (size_t j = 0; j < nwant; j++) {
