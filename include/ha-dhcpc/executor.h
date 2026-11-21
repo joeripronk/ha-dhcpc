@@ -96,6 +96,11 @@ int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired,
 int hadc_executor_monitor_start(hadc_ctx_t *ctx); /* needs hadc_executor_init first */
 void hadc_executor_audit_tick(hadc_ctx_t *ctx);
 
+/* Post-change drift verification for routing changes made outside the
+ * declarative apply (OSPF-learned routes). Logs divergences from the promised
+ * state and tracks routes added/removed by hand. */
+void hadc_executor_verify_routes(const char *reason);
+
 /* Executor facet of the status JSON: applied hash, last verification
  * (-1 = not verified yet, 0 = live state matches desired, 1 = drift seen),
  * reconciliations performed, and whether the rtnetlink monitor is active. */

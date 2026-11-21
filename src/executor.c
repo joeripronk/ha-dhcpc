@@ -38,7 +38,8 @@
 static int nl_addr_add(struct nl_sock *sk, int ifindex, const struct in_addr *ip,
                        unsigned prefixlen);
 static int nl_link_set_state(struct nl_sock *sk, int ifindex, bool up);
-static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d);
+static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d,
+                          const hadc_desired_t *prev);
 static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
                                  const char *reason, bool from_drift);
 static void monitor_ready(hadc_ctx_t *ctx, int fd);
@@ -58,6 +59,19 @@ static uint64_t g_last_vip_neigh_collect_ms;
 static uint64_t g_last_audit_ms;
 static uint64_t g_drift_reconciled;
 static int g_last_verify = -1; /* -1 = unverified, 0 = matches, 1 = drift */
+
+/* Routes someone else put in the main table (e.g. `ip route add ...`). We do
+ * not delete them; we log when they appear and when they later disappear. */
+#define HADC_MANUAL_ROUTE_MAX 32
+typedef struct {
+    struct in_addr dst;
+    unsigned plen;
+    struct in_addr gw;
+} hadc_manual_route_t;
+static hadc_manual_route_t g_manual[HADC_MANUAL_ROUTE_MAX];
+static size_t g_n_manual;
+static uint64_t g_manual_added;
+static uint64_t g_manual_removed;
 
 static void nl_cache_drop(struct nl_cache **c)
 {
@@ -1516,12 +1530,142 @@ static bool neigh_holds(struct nl_cache *ncache, int ifindex,
     return ok;
 }
 
+/* Is (dst,plen,gw) one of the routes the executor promised? */
+static bool promised_route(const hadc_desired_t *d, const struct in_addr *dst,
+                           unsigned plen, const struct in_addr *gw)
+{
+    if (!d)
+        return false;
+    const struct in_addr *via = default_nexthop(d);
+    if (plen == 0 && dst->s_addr == 0 && gw->s_addr == via->s_addr)
+        return true;
+    if (d->backup_route && plen == 0 && dst->s_addr == 0 &&
+        gw->s_addr == d->backup_gateway.s_addr)
+        return true;
+    if (server_needs_pin(d) && plen == 32 && dst->s_addr == d->server_id.s_addr &&
+        gw->s_addr == d->gateway.s_addr)
+        return true;
+    if (d->steer_via.s_addr && gw->s_addr == d->steer_via.s_addr) {
+        static const struct in_addr low;
+        struct in_addr high;
+        high.s_addr = htonl(0x80000000u);
+        if (plen == 1 && (dst->s_addr == low.s_addr || dst->s_addr == high.s_addr))
+            return true;
+        vip_split_t vips[VIP_SPLIT_MAX];
+        size_t n = vip_splits(d, &d->steer_via, vips, VIP_SPLIT_MAX);
+        for (size_t i = 0; i < n; i++)
+            if (vips[i].plen == plen && vips[i].net.s_addr == dst->s_addr)
+                return true;
+    }
+    return false;
+}
+
+static bool manual_known(const struct in_addr *dst, unsigned plen,
+                         const struct in_addr *gw, size_t *idx)
+{
+    for (size_t i = 0; i < g_n_manual; i++) {
+        if (g_manual[i].dst.s_addr == dst->s_addr && g_manual[i].plen == plen &&
+            g_manual[i].gw.s_addr == gw->s_addr) {
+            *idx = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void manual_route_log(const char *what, const struct in_addr *dst,
+                             unsigned plen, const struct in_addr *gw)
+{
+    char dbuf[INET_ADDRSTRLEN], gwbuf[INET_ADDRSTRLEN];
+    hadc_ipv4_format(*dst, dbuf, sizeof(dbuf));
+    hadc_ipv4_format(*gw, gwbuf, sizeof(gwbuf));
+    hadc_info("executor: manual route %s: %s/%u via %s", what, dbuf, plen, gwbuf);
+}
+
+struct manual_scan {
+    const hadc_desired_t *d;
+    bool seen[HADC_MANUAL_ROUTE_MAX];
+};
+
+static void manual_scan_cb(struct nl_object *obj, void *p)
+{
+    struct manual_scan *s = p;
+    struct rtnl_route *r = (struct rtnl_route *)obj;
+    if (rtnl_route_get_table(r) != RT_TABLE_MAIN ||
+        rtnl_route_get_type(r) != RTN_UNICAST)
+        return;
+    /* RTPROT_OSPF is routing.c's namespace, including routes left in the
+     * kernel by a previous instance across a restart: not manual additions. */
+    if (rtnl_route_get_protocol(r) == RTPROT_OSPF)
+        return;
+    struct nl_addr *dst = rtnl_route_get_dst(r);
+    if (!dst || nl_addr_get_family(dst) != AF_INET || nl_addr_get_len(dst) != 4)
+        return;
+    /* Connected/kernel routes carry no gateway: not a hand-added route. */
+    if (rtnl_route_get_nnexthops(r) == 0)
+        return;
+    struct nl_addr *gwa = rtnl_route_nh_get_gateway(rtnl_route_nexthop_n(r, 0));
+    if (!gwa || nl_addr_get_len(gwa) != 4)
+        return;
+    struct in_addr d4, gw4;
+    memcpy(&d4, nl_addr_get_binary_addr(dst), 4);
+    memcpy(&gw4, nl_addr_get_binary_addr(gwa), 4);
+    unsigned plen = nl_addr_get_prefixlen(dst);
+
+    size_t idx = 0;
+    bool known = manual_known(&d4, plen, &gw4, &idx);
+    if (promised_route(s->d, &d4, plen, &gw4) ||
+        hadc_routing_route_owned(&d4, plen, &gw4)) {
+        /* Still in the kernel, just no longer foreign: keep it marked seen so
+         * it is not logged as "removed" when ownership changes. */
+        if (known)
+            s->seen[idx] = true;
+        return;
+    }
+    if (known) {
+        s->seen[idx] = true;
+        return;
+    }
+    if (g_n_manual >= HADC_MANUAL_ROUTE_MAX)
+        return;
+    g_manual[g_n_manual] = (hadc_manual_route_t){ .dst = d4, .plen = plen, .gw = gw4 };
+    s->seen[g_n_manual] = true;
+    g_n_manual++;
+    g_manual_added++;
+    manual_route_log("added", &d4, plen, &gw4);
+}
+
+/* Compare the live main table against everything we promised (executor plus
+ * OSPF-learned routes). Record new foreign routes and report their later
+ * removal; never delete them. */
+static void check_manual_routes_locked(struct nl_cache *rcache, const hadc_desired_t *d)
+{
+    if (!rcache)
+        return;
+    struct manual_scan s;
+    memset(&s, 0, sizeof(s));
+    s.d = d;
+    nl_cache_foreach(rcache, manual_scan_cb, &s);
+    for (size_t i = 0; i < g_n_manual; ) {
+        if (s.seen[i]) {
+            i++;
+            continue;
+        }
+        manual_route_log("removed", &g_manual[i].dst, g_manual[i].plen, &g_manual[i].gw);
+        g_manual[i] = g_manual[g_n_manual - 1];
+        s.seen[i] = s.seen[g_n_manual - 1];
+        g_n_manual--;
+        g_manual_removed++;
+    }
+}
+
 /* Drift verification: compare the desired state against live kernel state for
  * the resources we own (lease address, cluster addresses, default routes,
  * programmed neighbor entry, link state). DNS is hook-managed and not
  * verified here. Returns the number of diverged managed rows (0 = matches),
  * or -1 when live state cannot be read. */
-static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d)
+static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d,
+                          const hadc_desired_t *prev)
 {
     struct nl_cache *lcache = NULL, *acache = NULL, *rcache = NULL, *ncache = NULL;
     struct rtnl_link *link = NULL;
@@ -1552,7 +1696,7 @@ static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d)
          * it, a slave must not (a leftover from a previous life as master
          * counts as drift, matching apply_cluster_addrs). */
         if (d->cluster_addrs_present ||
-            (g_applied_valid && g_applied.cluster_addrs_present)) {
+            (prev && prev->cluster_addrs_present)) {
             for (size_t i = 0; i < d->n_cluster_ifaces; i++) {
                 const hadc_cluster_if_t *ci = &d->cluster_ifaces[i];
                 struct rtnl_link *cl = rtnl_link_get_by_name(lcache,
@@ -1593,11 +1737,11 @@ static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d)
         /* Seamless-takeover steering routes (split /1s plus VIP splits) are
          * ours while steering is on (must exist) and gone once it is off (must
          * not linger). */
-        if (d->steer_via.s_addr || (g_applied_valid && g_applied.steer_via.s_addr)) {
+        if (d->steer_via.s_addr || (prev && prev->steer_via.s_addr)) {
             static const struct in_addr low;
             struct in_addr high;
             const struct in_addr *split[2] = { &low, &high };
-            const hadc_desired_t *eff = d->steer_via.s_addr ? d : &g_applied;
+            const hadc_desired_t *eff = d->steer_via.s_addr ? d : prev;
             const struct in_addr *via = &eff->steer_via;
             vip_split_t vips[VIP_SPLIT_MAX];
             size_t n_vips;
@@ -1615,12 +1759,15 @@ static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d)
             }
         }
         /* Stale split routes via an old nexthop survive if a delete failed
-         * or the handoff target changed mid-hold.  Check unconditionally:
-         * once g_applied.steer_via clears, the block above cannot see them. */
+         * or the handoff target changed mid-hold. Check unconditionally:
+         * once the previous steer_via clears, the block above cannot see them. */
         drift += steering_route_stale_count(ctx, rcache,
             d->steer_via.s_addr ? &d->steer_via : NULL, d);
     }
 out:
+    /* Drift verification also accounts for routes nobody promised: log their
+     * appearance and later disappearance (never delete them). */
+    check_manual_routes_locked(rcache, d);
     if (link)
         rtnl_link_put(link);
     nl_cache_drop(&lcache);
@@ -1631,6 +1778,19 @@ out:
     return drift;
 }
 
+void hadc_executor_verify_routes(const char *reason)
+{
+    struct nl_cache *rcache = NULL;
+    hadc_maint_lock();
+    if (g_sk && hadc_nl_alloc_caches(g_sk, NULL, NULL, &rcache, NULL) == 0 && rcache) {
+        check_manual_routes_locked(rcache, g_applied_valid ? &g_applied : NULL);
+        if (reason)
+            hadc_dbg("executor: route drift check done (%s)", reason);
+        nl_cache_drop(&rcache);
+    }
+    hadc_maint_unlock();
+}
+
 static void reconcile_now(hadc_ctx_t *ctx, const char *reason)
 {
     hadc_desired_t desired;
@@ -1639,7 +1799,7 @@ static void reconcile_now(hadc_ctx_t *ctx, const char *reason)
     if (!g_applied_valid)
         return; /* nothing applied yet: nothing to reconcile against */
     hadc_executor_desired(ctx, &ctx->lease, &desired);
-    v = verify_desired(ctx, &desired);
+    v = verify_desired(ctx, &desired, &g_applied);
     g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
     if (v <= 0)
         return;
@@ -1760,9 +1920,19 @@ json_t *hadc_executor_status(void)
         for (size_t i = 0; i < 32; i++)
             snprintf(hash + i * 2, 3, "%02x", g_applied.config_hash[i]);
     }
-    json_t *o = json_pack("{s:s, s:I, s:I, s:b}", "applied_hash", hash, "verified",
-        (json_int_t)g_last_verify, "drift_reconciled", (json_int_t)g_drift_reconciled,
-        "monitor", g_mon_fd >= 0);
+    json_t *o = json_pack("{s:s, s:I, s:I, s:b, s:I, s:I, s:o}", "applied_hash", hash,
+        "verified", (json_int_t)g_last_verify, "drift_reconciled",
+        (json_int_t)g_drift_reconciled, "monitor", g_mon_fd >= 0,
+        "manual_added", (json_int_t)g_manual_added, "manual_removed",
+        (json_int_t)g_manual_removed, "manual_routes", json_array());
+    json_t *manual = json_object_get(o, "manual_routes");
+    for (size_t i = 0; manual && i < g_n_manual; i++) {
+        char dbuf[INET_ADDRSTRLEN], gwbuf[INET_ADDRSTRLEN], txt[80];
+        hadc_ipv4_format(g_manual[i].dst, dbuf, sizeof(dbuf));
+        hadc_ipv4_format(g_manual[i].gw, gwbuf, sizeof(gwbuf));
+        snprintf(txt, sizeof(txt), "%s/%u via %s", dbuf, g_manual[i].plen, gwbuf);
+        json_array_append_new(manual, json_string(txt));
+    }
     hadc_maint_unlock();
     return o;
 }
@@ -1776,7 +1946,7 @@ int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired, const ch
          * external manager (netifd reload, ip addr flush) may have removed
          * what we applied. Verify against live state before declaring a
          * no-op. */
-        int v = verify_desired(ctx, desired);
+        int v = verify_desired(ctx, desired, g_applied_valid ? &g_applied : NULL);
         g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
         if (v == 0) {
             hadc_dbg("executor: desired state already applied (no delta, reason=%s)",
@@ -1802,7 +1972,10 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
     struct rtnl_link *link = NULL;
     struct rtnl_addr *stale;
     struct rtnl_route *sroute;
-    const hadc_desired_t *prev = g_applied_valid ? &g_applied : NULL;
+    hadc_desired_t prev_storage;
+    const hadc_desired_t *prev = g_applied_valid ? &prev_storage : NULL;
+    if (prev)
+        prev_storage = g_applied;
     int ifindex, fatal = 0, ar = 0;
     bool steer_cleanup_failed = false;
     bool stale_addr_removed = false;
@@ -1811,6 +1984,14 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
         hadc_err("executor: netlink socket not open");
         return -1;
     }
+
+    /* Promise first: record the state we are about to make true, before any
+     * netlink mutation. Teardown decisions below use the snapshot above, and
+     * the post-change verification compares the kernel against this promise.
+     * A fatal apply rolls this back at `out:` so failed work is retried. */
+    g_applied = *desired;
+    g_applied_valid = true;
+
     hadc_info("executor: apply %s reason=%s interface=%s present=%d hash=%02x%02x%02x%02x",
         from_drift ? "drift" : "delta", reason, desired->interface, desired->present,
         desired->config_hash[0], desired->config_hash[1], desired->config_hash[2],
@@ -2192,7 +2373,7 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
              * not just the last desired one: a failed delete or a target
              * change mid-hold can leave routes via earlier nexthops behind. */
             if (steering_route_cleanup(ctx, g_sk, rcache, prev, NULL, reason)) {
-                fatal = -1; /* keep g_applied; retry on next audit */
+                fatal = -1; /* promise rolled back at out:; retry on next audit */
                 steer_cleanup_failed = true;
             }
         }
@@ -2240,8 +2421,28 @@ out:
     if (!fatal) {
         apply_disable_ipv6(ctx);
         apply_rp_filter(ctx);
-        g_applied = *desired;
-        g_applied_valid = true;
+    }
+    /* Post-change drift check: the promise was committed up front, so verify
+     * the live kernel against it and report anything still diverged. This also
+     * records routes that were added or removed by hand. */
+    {
+        int v = verify_desired(ctx, desired, prev);
+        g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
+        if (v > 0)
+            hadc_info("executor: post-change drift check: %d managed row(s) "
+                      "still diverged (reason=%s)", v, reason);
+        else if (v < 0)
+            hadc_warn("executor: post-change drift check could not read live state "
+                      "(reason=%s)", reason);
+    }
+    /* A fatal apply did not finish. Roll the promise back so the drift monitor
+     * retries the failed work with the right predecessor — e.g. steering-route
+     * cleanup, which is only attempted while prev->steer_via is still set. */
+    if (fatal) {
+        if (prev)
+            g_applied = prev_storage;
+        else
+            g_applied_valid = false;
     }
     rtnl_link_put(link); /* get_by_name returned a new reference */
     nl_cache_drop(&lcache);

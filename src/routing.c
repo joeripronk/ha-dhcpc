@@ -64,6 +64,9 @@ typedef struct {
 
     hadc_routing_installed_t installed[HADC_ROUTING_MAX_INSTALLED];
     size_t n_installed;
+    /* Promised fabric-learned routes, recorded before any netlink change. */
+    hadc_routing_installed_t promised[HADC_ROUTING_MAX_INSTALLED];
+    size_t n_promised;
 
 } hadc_routing_state_t;
 
@@ -314,6 +317,17 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     if (ifas)
         freeifaddrs(ifas);
 
+    /* Promise first: record exactly what we intend to own before any netlink
+     * change. The drift verifier uses this to distinguish our routes from ones
+     * someone added by hand. Keep a private to-do copy because the reconcile
+     * below marks already-installed entries as no longer needing work. */
+    g_rs.n_promised = nwant;
+    for (size_t i = 0; i < nwant; i++)
+        g_rs.promised[i] = want[i];
+    hadc_routing_installed_t todo[HADC_ROUTING_MAX_INSTALLED];
+    size_t ntodo = nwant;
+    memcpy(todo, want, nwant * sizeof(want[0]));
+
     /* Remove stale installed routes not desired (or changed nexthop). During a
      * graceful restart keep everything installed: a restarting peer's adjacency
      * briefly drops to Init, its nexthop cannot be resolved, and the resulting
@@ -324,11 +338,11 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
          * the install loop below doesn't re-add them needlessly. A route whose
          * nexthop changed mid-grace keeps its old one until the window ends. */
         for (size_t i = 0; i < g_rs.n_installed; i++) {
-            for (size_t j = 0; j < nwant; j++) {
-                if (g_rs.installed[i].prefix.s_addr == want[j].prefix.s_addr &&
-                    g_rs.installed[i].prefixlen == want[j].prefixlen &&
-                    g_rs.installed[i].nexthop.s_addr == want[j].nexthop.s_addr) {
-                    want[j].valid = false;
+            for (size_t j = 0; j < ntodo; j++) {
+                if (g_rs.installed[i].prefix.s_addr == todo[j].prefix.s_addr &&
+                    g_rs.installed[i].prefixlen == todo[j].prefixlen &&
+                    g_rs.installed[i].nexthop.s_addr == todo[j].nexthop.s_addr) {
+                    todo[j].valid = false;
                     break;
                 }
             }
@@ -336,12 +350,12 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     } else {
         for (size_t i = 0; i < g_rs.n_installed; ) {
             bool keep = false;
-            for (size_t j = 0; j < nwant; j++) {
-                if (g_rs.installed[i].prefix.s_addr == want[j].prefix.s_addr &&
-                    g_rs.installed[i].prefixlen == want[j].prefixlen &&
-                    g_rs.installed[i].nexthop.s_addr == want[j].nexthop.s_addr) {
+            for (size_t j = 0; j < ntodo; j++) {
+                if (g_rs.installed[i].prefix.s_addr == todo[j].prefix.s_addr &&
+                    g_rs.installed[i].prefixlen == todo[j].prefixlen &&
+                    g_rs.installed[i].nexthop.s_addr == todo[j].nexthop.s_addr) {
                     keep = true;
-                    want[j].valid = false; /* already present */
+                    todo[j].valid = false; /* already present */
                     break;
                 }
             }
@@ -356,34 +370,38 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
         }
     }
 
-    for (size_t j = 0; j < nwant; j++) {
-        if (!want[j].valid) continue;
+    for (size_t j = 0; j < ntodo; j++) {
+        if (!todo[j].valid) continue;
         if (g_rs.n_installed >= HADC_ROUTING_MAX_INSTALLED) break;
         /* avoid replacing unrelated/direct routes: try create-only first */
         int rc = rtmsg_send(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK,
-                            want[j].prefix, want[j].prefixlen, want[j].nexthop);
+                            todo[j].prefix, todo[j].prefixlen, todo[j].nexthop);
         if (rc == -EEXIST) {
             /* already present (possibly managed externally or by us after restart loss);
              * do not overwrite unknown owner */
             char p[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &want[j].prefix, p, sizeof(p));
-            inet_ntop(AF_INET, &want[j].nexthop, gw, sizeof(gw));
-            hadc_dbg("routing: learned route %s/%u via %s exists, not overwriting", p, want[j].prefixlen, gw);
+            inet_ntop(AF_INET, &todo[j].prefix, p, sizeof(p));
+            inet_ntop(AF_INET, &todo[j].nexthop, gw, sizeof(gw));
+            hadc_dbg("routing: learned route %s/%u via %s exists, not overwriting", p, todo[j].prefixlen, gw);
             continue;
         }
         if (rc < 0) {
             char p[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &want[j].prefix, p, sizeof(p));
-            inet_ntop(AF_INET, &want[j].nexthop, gw, sizeof(gw));
-            hadc_dbg("routing: failed to install learned route %s/%u via %s: %s", p, want[j].prefixlen, gw, strerror(-rc > 0 ? -rc : errno));
+            inet_ntop(AF_INET, &todo[j].prefix, p, sizeof(p));
+            inet_ntop(AF_INET, &todo[j].nexthop, gw, sizeof(gw));
+            hadc_dbg("routing: failed to install learned route %s/%u via %s: %s", p, todo[j].prefixlen, gw, strerror(-rc > 0 ? -rc : errno));
             continue;
         }
-        g_rs.installed[g_rs.n_installed++] = want[j];
+        g_rs.installed[g_rs.n_installed++] = todo[j];
         char p[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &want[j].prefix, p, sizeof(p));
-        inet_ntop(AF_INET, &want[j].nexthop, gw, sizeof(gw));
-        hadc_info("routing: installed learned route %s/%u via %s proto ospf", p, want[j].prefixlen, gw);
+        inet_ntop(AF_INET, &todo[j].prefix, p, sizeof(p));
+        inet_ntop(AF_INET, &todo[j].nexthop, gw, sizeof(gw));
+        hadc_info("routing: installed learned route %s/%u via %s proto ospf", p, todo[j].prefixlen, gw);
     }
+
+    /* Post-change drift check: verify the promised set against the kernel and
+     * log manual additions/removals through the shared executor verifier. */
+    hadc_executor_verify_routes(g_rs.reason);
 }
 
 static void backend_apply_local(hadc_ctx_t *ctx, bool want_pub, bool want_def,
@@ -545,6 +563,7 @@ void hadc_routing_shutdown(hadc_ctx_t *ctx)
                    g_rs.installed[i].prefixlen, g_rs.installed[i].nexthop);
     }
     g_rs.n_installed = 0;
+    g_rs.n_promised = 0;
     hadc_ospf_shutdown(ctx);
     g_rs.n_want_prefixes = 0;
     g_rs.advertised_public_ip32 = false;
@@ -819,6 +838,7 @@ json_t *hadc_routing_status(hadc_ctx_t *ctx)
         json_object_set_new(state, "originated_prefix_count", json_integer((int)g_rs.n_want_prefixes));
         json_object_set_new(state, "originated_prefixes", prefixes ? prefixes : json_array());
         json_object_set_new(state, "installed_route_count", json_integer((int)g_rs.n_installed));
+        json_object_set_new(state, "promised_route_count", json_integer((int)g_rs.n_promised));
         json_object_set_new(o, "state", state);
     } else {
         json_decref(cands);
@@ -839,4 +859,34 @@ json_t *hadc_routing_status(hadc_ctx_t *ctx)
     json_object_set_new(o, "ospf", ost);
     hadc_maint_unlock();
     return o;
+}
+
+size_t hadc_routing_promised_routes(hadc_routing_promised_route_t *out, size_t max)
+{
+    hadc_maint_lock();
+    size_t n = g_rs.n_promised < max ? g_rs.n_promised : max;
+    for (size_t i = 0; i < n; i++) {
+        out[i].prefix = g_rs.promised[i].prefix;
+        out[i].prefixlen = g_rs.promised[i].prefixlen;
+        out[i].nexthop = g_rs.promised[i].nexthop;
+    }
+    hadc_maint_unlock();
+    return n;
+}
+
+bool hadc_routing_route_owned(const struct in_addr *prefix, unsigned prefixlen,
+                              const struct in_addr *nexthop)
+{
+    hadc_maint_lock();
+    bool owned = false;
+    for (size_t i = 0; i < g_rs.n_promised && !owned; i++)
+        owned = g_rs.promised[i].prefix.s_addr == prefix->s_addr &&
+                g_rs.promised[i].prefixlen == prefixlen &&
+                g_rs.promised[i].nexthop.s_addr == nexthop->s_addr;
+    for (size_t i = 0; i < g_rs.n_installed && !owned; i++)
+        owned = g_rs.installed[i].prefix.s_addr == prefix->s_addr &&
+                g_rs.installed[i].prefixlen == prefixlen &&
+                g_rs.installed[i].nexthop.s_addr == nexthop->s_addr;
+    hadc_maint_unlock();
+    return owned;
 }

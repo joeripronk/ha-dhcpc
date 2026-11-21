@@ -48,6 +48,19 @@ struct in_addr hadc_routing_backup_gateway(hadc_ctx_t *ctx);
 /* Effective router-id used for routing/OSPF identity (defaults to self cluster IP). */
 const char *hadc_routing_router_id(hadc_ctx_t *ctx);
 
+/* Promised fabric-learned routes: the set routing.c intends to own. Set before
+ * netlink changes, then checked by the drift verifier so it can tell our routes
+ * from routes someone added by hand. */
+typedef struct {
+    struct in_addr prefix;
+    unsigned prefixlen;
+    struct in_addr nexthop;
+} hadc_routing_promised_route_t;
+
+size_t hadc_routing_promised_routes(hadc_routing_promised_route_t *out, size_t max);
+bool hadc_routing_route_owned(const struct in_addr *prefix, unsigned prefixlen,
+                              const struct in_addr *nexthop);
+
 /* JSON status facet for ctl/status. */
 json_t *hadc_routing_status(hadc_ctx_t *ctx);
 

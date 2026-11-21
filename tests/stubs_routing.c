@@ -1,12 +1,20 @@
 #include <netinet/in.h>
 #include "internal.h"
 #include "ha-dhcpc/cluster.h"
+#include "ha-dhcpc/routing.h"
 
 struct in_addr hadc_routing_backup_gateway(hadc_ctx_t *ctx)
 {
     (void)ctx;
     struct in_addr none = {0};
     return none;
+}
+
+bool hadc_routing_route_owned(const struct in_addr *prefix, unsigned prefixlen,
+                              const struct in_addr *nexthop)
+{
+    (void)prefix; (void)prefixlen; (void)nexthop;
+    return false;
 }
 
 void hadc_ospf_collect_self_lsas(void *arr)
