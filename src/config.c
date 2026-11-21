@@ -6,8 +6,10 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <jansson.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,6 +212,24 @@ int hadc_config_write_text(const char *path, const char *text,
         unlink(tmp);
         return -1;
     }
+    /* Fsync the directory so a crash cannot lose the rename itself. */
+    char dir[HADC_PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash)
+        snprintf(dir, sizeof(dir), ".");
+    else if (slash == dir)
+        dir[1] = '\0';
+    else
+        *slash = '\0';
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd < 0 || fsync(dfd) != 0) {
+        snprintf(err, errlen, "config: fsync dir %s: %s", dir, strerror(errno));
+        if (dfd >= 0)
+            close(dfd);
+        return -1;
+    }
+    close(dfd);
 
     /* verify: the file on disk must digest to what we were told it would */
     if (hadc_config_read_bytes(path, HADC_CONF_MAX_BYTES, &bytes, &len, err, errlen) != 0)
@@ -488,7 +508,16 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                 goto derr;
             }
             json_t *pj = json_object_get(m, "priority");
-            mm->priority = (pj && json_is_integer(pj)) ? (int)json_integer_value(pj) : 0;
+            if (pj && !json_is_null(pj)) {
+                if (!json_is_integer(pj) ||
+                    json_integer_value(pj) < INT_MIN || json_integer_value(pj) > INT_MAX) {
+                    snprintf(err, errlen, "config member %s: priority must be an integer", mm->id);
+                    goto derr;
+                }
+                mm->priority = (int)json_integer_value(pj);
+            } else {
+                mm->priority = 0;
+            }
         }
     }
 

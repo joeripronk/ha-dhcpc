@@ -259,22 +259,29 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
         ctx->running = false;
         return;
     }
-    if ((ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) && hadc_cluster_handoff(ctx)) {
+    bool is_master = (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
+    if (force) {
+        hadc_warn("signal %u received; shutting down without handoff", si.ssi_signo);
+        ctx->shutting_down = true;
+        ctx->running = false;
+        return;
+    }
+    if (!is_master) {
+        /* A slave/demoting node has nothing to hand off — a normal stop must
+         * still exit instead of being reported as a cancelled shutdown. */
+        hadc_info("signal %u received; not master, shutting down", si.ssi_signo);
+        ctx->shutting_down = true;
+        ctx->running = false;
+        return;
+    }
+    if (hadc_cluster_handoff(ctx)) {
         hadc_info("signal %u received; handed off before shutdown", si.ssi_signo);
         ctx->shutting_down = true;
         ctx->running = false;
         return;
     }
-    const char *reason = (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)
-                             ? "no live peer available for handoff"
-                             : "not master, cannot hand off";
-    if (force) {
-        hadc_warn("signal %u received; %s, shutting down without handoff", si.ssi_signo, reason);
-        ctx->shutting_down = true;
-        ctx->running = false;
-        return;
-    }
-    hadc_warn("signal %u received; %s, shutdown cancelled", si.ssi_signo, reason);
+    hadc_warn("signal %u received; no live peer available for handoff, shutdown cancelled "
+              "(use SIGTERM with sigterm_action=now or SIGKILL)", si.ssi_signo);
 }
 
 /* DHCP engine callbacks (dhcpcore adapter -> daemon). */
@@ -705,12 +712,12 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
             desired.add_routes = ctx->conf.apply.routes;
         }
         desired.backup_route = false;
-        hadc_executor_apply(ctx, &desired, "DEMOTE-VIPS-HOLD");
+        int apply_rc = hadc_executor_apply(ctx, &desired, "DEMOTE-VIPS-HOLD");
         hadc_routing_reconcile(ctx, "demote-hold");
-        /* Takeover handshake ack basis: steering routes are installed by the
-         * apply above when steering is active; a live takeover_prep from the
-         * handoff target is acked only then. */
-        ctx->steering_routes_ready = (desired.steer_via.s_addr != 0);
+        /* Takeover handshake ack basis: only claim steering is ready when the
+         * apply actually installed the /+1 routes. A failed apply must not
+         * make the new master finalize as if traffic were already steered. */
+        ctx->steering_routes_ready = (apply_rc == 0 && desired.steer_via.s_addr != 0);
     } else {
         /* SLAVE or other: ensure not holding */
         ctx->handoff_forward_hold = false;

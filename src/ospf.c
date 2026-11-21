@@ -333,10 +333,22 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
                 !json_is_integer(js) || !json_is_integer(ja))
                 continue;
             const char *hx = json_string_value(jb);
-            size_t blen = strlen(hx) / 2;
+            size_t hxlen = strlen(hx);
             /* full[] below holds hdr + body; a larger body would overflow it */
-            if (blen > OSPF_MTU - sizeof(ospf_lsa_hdr_t))
-                break;
+            if (hxlen % 2 || hxlen / 2 > OSPF_MTU - sizeof(ospf_lsa_hdr_t))
+                continue;
+            size_t blen = hxlen / 2;
+            bool bad_hex = false;
+            for (size_t k = 0; k < hxlen; k++) {
+                char ch = hx[k];
+                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                      (ch >= 'A' && ch <= 'F'))) {
+                    bad_hex = true;
+                    break;
+                }
+            }
+            if (bad_hex)
+                continue;
             ospf_lsa_t *ls = &g_ospf.lsdb[g_ospf.n_lsas];
             memset(ls, 0, sizeof(*ls));
             ls->hdr.type = (uint8_t)json_integer_value(jt);
@@ -643,6 +655,10 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
         }
         return false;
     }
+    /* Graceful restart freezes the LSDB: ignore MaxAge withdrawals from peers
+     * until the window ends, so no learned route is lost mid-restart. */
+    if (maxage && hadc_cluster_graceful_active(g_ospf.ctx))
+        return false;
 
     if (old) {
         if (!lsa_more_recent(h, &old->hdr) && ntohl(h->seq) == ntohl(old->hdr.seq) &&
@@ -654,35 +670,43 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
         if (!lsa_more_recent(h, &old->hdr) &&
             !(maxage && ntohl(h->seq) >= ntohl(old->hdr.seq)))
             return false;
-        free(old->body);
-        old->body = NULL;
-        old->valid = false;
-    } else {
-        if (maxage)
-            return false; /* do not install unknown MaxAge */
-        if (g_ospf.n_lsas >= OSPF_MAX_LSAS)
-            return false;
-        old = &g_ospf.lsdb[g_ospf.n_lsas++];
-        memset(old, 0, sizeof(*old));
-    }
-
-    if (maxage) {
-        /* remove learned MaxAge LSA */
-        for (size_t i = 0; i < g_ospf.n_lsas; i++) {
-            if (&g_ospf.lsdb[i] == old) { remove_lsa_at(i); break; }
-        }
-        return true;
+    } else if (maxage) {
+        return false; /* do not install unknown MaxAge */
     }
 
     size_t body_len = len - sizeof(*h);
-    old->hdr = *h;
-    old->body = body_len ? malloc(body_len) : NULL;
-    if (body_len && !old->body) {
-        for (size_t i = 0; i < g_ospf.n_lsas; i++)
-            if (&g_ospf.lsdb[i] == old) { remove_lsa_at(i); break; }
+    /* Allocate first: on OOM the previously valid LSA must stay intact. */
+    uint8_t *new_body = body_len ? malloc(body_len) : NULL;
+    if (body_len && !new_body) {
         hadc_warn("ospf: out of memory installing LSA, ignoring");
         return false;
     }
+
+    if (old) {
+        if (maxage) {
+            /* remove learned MaxAge LSA */
+            free(old->body);
+            old->body = NULL;
+            old->valid = false;
+            for (size_t i = 0; i < g_ospf.n_lsas; i++) {
+                if (&g_ospf.lsdb[i] == old) { remove_lsa_at(i); break; }
+            }
+            free(new_body);
+            return true;
+        }
+        free(old->body);
+        old->body = new_body;
+    } else {
+        if (g_ospf.n_lsas >= OSPF_MAX_LSAS) {
+            free(new_body);
+            return false;
+        }
+        old = &g_ospf.lsdb[g_ospf.n_lsas++];
+        memset(old, 0, sizeof(*old));
+        old->body = new_body;
+    }
+
+    old->hdr = *h;
     if (body_len)
         memcpy(old->body, lsapkt + sizeof(*h), body_len);
     old->body_len = body_len;
@@ -1774,6 +1798,19 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
         }
     }
 
+    /* Check capacity before touching the LSDB. Removing self LSAs first and
+     * then returning on a full LSDB would make this node disappear from the
+     * area with no MaxAge withdrawal. Even with a saturated LSDB the existing
+     * self LSAs must stay installed. */
+    size_t n_self = 0;
+    for (size_t i = 0; i < g_ospf.n_lsas; i++)
+        if (g_ospf.lsdb[i].self)
+            n_self++;
+    if (n_self > g_ospf.n_lsas || g_ospf.n_lsas - n_self >= OSPF_MAX_LSAS) {
+        for (size_t i = 0; i < n_old_self; i++) free(old_self[i].body);
+        return;
+    }
+
     /* Build a single self Router-LSA with stub links for originated prefixes. */
     /* remove self from lsdb (bodies freed); snapshots above own copies */
     for (size_t i = 0; i < g_ospf.n_lsas; ) {
@@ -1784,10 +1821,6 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
             continue;
         }
         i++;
-    }
-    if (g_ospf.n_lsas >= OSPF_MAX_LSAS) {
-        for (size_t i = 0; i < n_old_self; i++) free(old_self[i].body);
-        return;
     }
 
     typedef struct { uint32_t id; uint32_t data; uint8_t type; uint8_t tos; uint16_t metric; } __attribute__((packed)) rlink_t;
@@ -1990,10 +2023,13 @@ static void ospf_tick_locked(void)
         g_ospf.last_hello_sent = now;
     }
 
-    /* Age out learned LSAs; self LSAs are refreshed by originate/reconcile. */
+    /* Age out learned LSAs; self LSAs are refreshed by originate/reconcile.
+     * A graceful restart freezes the LSDB: don't expire learned LSAs mid-window
+     * even if they were already near MaxAge, or routes would be lost. */
+    bool graceful = hadc_cluster_graceful_active(ctx);
     for (size_t i = 0; i < g_ospf.n_lsas; ) {
         if (!g_ospf.lsdb[i].valid) { remove_lsa_at(i); continue; }
-        if (!g_ospf.lsdb[i].self) {
+        if (!g_ospf.lsdb[i].self && !graceful) {
             uint16_t age = ntohs(g_ospf.lsdb[i].hdr.age);
             unsigned adv = (unsigned)(now - g_ospf.lsdb[i].originated);
             if (age + adv >= OSPF_LSA_MAXAGE) {
@@ -2555,7 +2591,10 @@ json_t *hadc_ospf_status(hadc_ctx_t *ctx)
         pthread_mutex_lock(&g_ospf_snap_lock);
         if (g_ospf_status_snapshot)
             json_decref(g_ospf_status_snapshot);
-        g_ospf_status_snapshot = r ? json_incref(r) : NULL;
+        /* Cache an independent copy: callers add their own fields to the
+         * returned object (routing status augments the OSPF section), which
+         * would otherwise pollute the snapshot served to later stale reads. */
+        g_ospf_status_snapshot = r ? json_deep_copy(r) : NULL;
         pthread_mutex_unlock(&g_ospf_snap_lock);
         OSPF_UNLOCK();
         return r;

@@ -319,7 +319,21 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
      * briefly drops to Init, its nexthop cannot be resolved, and the resulting
      * smaller want[] would otherwise withdraw routes that must survive the
      * restart. Newly wanted routes are still installed below. */
-    if (!hadc_cluster_graceful_active(ctx)) {
+    if (hadc_cluster_graceful_active(ctx)) {
+        /* Don't withdraw anything, but still mark already-installed routes so
+         * the install loop below doesn't re-add them needlessly. A route whose
+         * nexthop changed mid-grace keeps its old one until the window ends. */
+        for (size_t i = 0; i < g_rs.n_installed; i++) {
+            for (size_t j = 0; j < nwant; j++) {
+                if (g_rs.installed[i].prefix.s_addr == want[j].prefix.s_addr &&
+                    g_rs.installed[i].prefixlen == want[j].prefixlen &&
+                    g_rs.installed[i].nexthop.s_addr == want[j].nexthop.s_addr) {
+                    want[j].valid = false;
+                    break;
+                }
+            }
+        }
+    } else {
         for (size_t i = 0; i < g_rs.n_installed; ) {
             bool keep = false;
             for (size_t j = 0; j < nwant; j++) {

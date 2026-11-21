@@ -488,10 +488,16 @@ static void *hb_thread_main(void *arg)
         snprintf(snap.self_id, sizeof(snap.self_id), "%s", ctx->conf.self);
         for (size_t i = 0; i < HADC_MEMBERS_MAX; i++)
             snap.peer_alive[i] = ctx->peers[i].alive ? 1 : 0;
-        snap.udp_fd = ctx->udp_fd;
+        /* Own a stable duplicate of the transport fd: a concurrent rebind
+         * closes ctx->udp_fd, and the bare integer could otherwise be reused
+         * by another subsystem before our sendto(). */
+        snap.udp_fd = ctx->udp_fd >= 0 ? fcntl(ctx->udp_fd, F_DUPFD_CLOEXEC, 0) : -1;
         HB_UNLOCK(ctx);
-        if (snap.cadence_ms == 0) /* hot-reload can zero the cadence: idle ticks */
+        if (snap.cadence_ms == 0) { /* hot-reload can zero the cadence: idle ticks */
+            if (snap.udp_fd >= 0)
+                close(snap.udp_fd);
             continue;
+        }
 
         uint8_t hb[32];
         memset(hb, 0, sizeof(hb));
@@ -511,7 +517,10 @@ static void *hb_thread_main(void *arg)
             hb[HADC_WIRE_HB_LEN + j] = (uint8_t)(bits >> (8 * j));
         size_t hlen = HADC_WIRE_HB_LEN + blen;
 
-        uint64_t now_ms = (uint64_t)hadc_realtime_ms();
+        /* Elapsed-time measurement for the stall watchdog must be monotonic:
+         * a realtime step (NTP/date) would underflow the uint64_t delta and
+         * demote a healthy master. The wire timestamp below stays realtime. */
+        uint64_t now_ms = (uint64_t)hadc_now_ms();
         for (uint8_t i = 0; i < snap.n_members; i++) {
             const hadc_member_t *m = &snap.members[i];
             if (!strcmp(m->id, snap.self_id))
@@ -524,6 +533,8 @@ static void *hb_thread_main(void *arg)
                 hadc_warn("cluster: send heartbeat to %s failed", m->id);
         }
 
+        if (snap.udp_fd >= 0)
+            close(snap.udp_fd);
         if (snap.gap_ms == 0) { /* watchdog off */
             last_send_ms = now_ms;
             continue;
@@ -1279,7 +1290,12 @@ int hadc_cluster_init(hadc_ctx_t *ctx)
         return -1;
     }
     fcntl(ctx->udp_fd, F_SETFL, O_NONBLOCK);
-    hadc_loop_add(ctx, ctx->udp_fd, udp_ready, 0);
+    if (hadc_loop_add(ctx, ctx->udp_fd, udp_ready, 0) != 0) {
+        hadc_err("cluster: registering transport fd with the event loop failed");
+        close(ctx->udp_fd);
+        ctx->udp_fd = -1;
+        return -1;
+    }
     g_bound = addr;
     {
         char abuf[INET_ADDRSTRLEN];

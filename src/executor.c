@@ -607,6 +607,9 @@ static void route_collect_cb(struct nl_object *obj, void *p)
 
     if (c->n >= sizeof(c->out) / sizeof(c->out[0]))
         return;
+    /* The cache spans every table; only the main table is ours to manage. */
+    if (rtnl_route_get_table(r) != RT_TABLE_MAIN)
+        return;
     if (!dst || nl_addr_get_family(dst) != AF_INET || nl_addr_get_len(dst) != 4)
         return;
     if (nl_addr_get_prefixlen(dst) == 0 &&
@@ -629,6 +632,8 @@ static void host_route_match_cb(struct nl_object *obj, void *p)
     struct nl_addr *gw;
     int i;
 
+    if (rtnl_route_get_table(r) != RT_TABLE_MAIN)
+        return;
     if (rtnl_route_get_type(r) != RTN_UNICAST)
         return;
     if (m->dst == NULL) {
@@ -1238,6 +1243,34 @@ static void apply_gw_neigh(int ifindex, const struct in_addr *gw,
     nl_addr_put(dst);
 }
 
+/* Drop a permanent neighbor entry we programmed for a gateway that changed. */
+static void delete_gw_neigh(int ifindex, const struct in_addr *gw)
+{
+    struct nl_cache *ncache = NULL;
+    struct rtnl_neigh *n;
+    struct nl_addr *dst;
+    char gwbuf[INET_ADDRSTRLEN];
+
+    if (!g_sk || !gw->s_addr)
+        return;
+    hadc_ipv4_format(*gw, gwbuf, sizeof(gwbuf));
+    dst = nl_addr_build(AF_INET, (void *)gw, 4);
+    if (!dst)
+        return;
+    if (hadc_nl_alloc_caches(g_sk, NULL, NULL, NULL, &ncache) < 0 || !ncache) {
+        nl_addr_put(dst);
+        return;
+    }
+    n = rtnl_neigh_get(ncache, ifindex, dst);
+    if (n) {
+        if (rtnl_neigh_delete(g_sk, n, 0) == 0)
+            hadc_info("executor: removed permanent neighbor for old gateway %s", gwbuf);
+        rtnl_neigh_put(n);
+    }
+    nl_cache_drop(&ncache);
+    nl_addr_put(dst);
+}
+
 /* Observe the gateway's hardware address from this node's neighbor table
  * (master-side cache population: only states the kernel would actually use
  * for forwarding count). 0 = learned, -1 = nothing resolved. */
@@ -1770,6 +1803,7 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
     const hadc_desired_t *prev = g_applied_valid ? &g_applied : NULL;
     int ifindex, fatal = 0, ar = 0;
     bool steer_cleanup_failed = false;
+    bool stale_addr_removed = false;
 
     if (!g_sk) {
         hadc_err("executor: netlink socket not open");
@@ -1816,15 +1850,21 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
             if ((ar = rtnl_addr_delete(g_sk, stale, 0)) < 0)
                 hadc_warn("executor: deleting address %s/%u failed: %s",
                     abuf, prev->prefixlen, nl_geterror(ar));
-            else
+            else {
                 hadc_info("executor: removed address %s/%u from %s (reason=%s)",
                     abuf, prev->prefixlen, desired->interface, reason);
+                /* acache still holds the deleted row; don't delete it twice if
+                 * the desired address is the same IP with a new prefix. */
+                stale_addr_removed = true;
+            }
         }
     }
     if (desired->present) {
         char abuf[INET_ADDRSTRLEN];
         hadc_ipv4_format(desired->address, abuf, sizeof(abuf));
-        struct rtnl_addr *cur = find_addr(acache, ifindex, &desired->address, -1);
+        struct rtnl_addr *cur = NULL;
+        if (!stale_addr_removed || !prev || desired->address.s_addr != prev->address.s_addr)
+            cur = find_addr(acache, ifindex, &desired->address, -1);
         if (cur && (unsigned)rtnl_addr_get_prefixlen(cur) != desired->prefixlen) {
             /* Same address, wrong prefix (e.g. left over by an older
                build): replace it, it is our lease address. */
@@ -1863,6 +1903,9 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
 
         if (desired->gateway.s_addr && desired->gw_mac_valid)
             apply_gw_neigh(ifindex, &desired->gateway, desired->gw_mac, reason);
+        if (prev && prev->gw_mac_valid && prev->gateway.s_addr &&
+            prev->gateway.s_addr != desired->gateway.s_addr)
+            delete_gw_neigh(ifindex, &prev->gateway);
 
         /* Pin the DHCP server-id with a /32 via the on-link lease gateway so a
          * gateway-probe failover that moves the default route cannot blackhole
@@ -2008,29 +2051,15 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
                         "(reason=%s)", bbuf, reason);
             }
         }
-        /* Optional: slave local-origin policy routing via master */
-        if (desired->slave_sync_wan && desired->slave_wan_local_via_master && desired->slave_wan_local_table > 0 && desired->backup_gateway.s_addr != 0) {
-            if ((ar = nl_rule_set_lookup_table(g_sk, (uint32_t)desired->slave_wan_local_table, 100, true)) < 0)
-                hadc_warn("executor: adding policy rule for table %d failed: %s", desired->slave_wan_local_table, nl_geterror(ar));
-            else
-                hadc_info("executor: ensured policy rule lookup table %d (reason=%s)", desired->slave_wan_local_table, reason);
-            if ((ar = nl_route_add_default_table(g_sk, 0, &desired->backup_gateway, 0, (uint32_t)desired->slave_wan_local_table)) < 0) {
-                char bbuf[INET_ADDRSTRLEN];
-                hadc_ipv4_format(desired->backup_gateway, bbuf, sizeof(bbuf));
-                if (ar == -NLE_EXIST)
-                    hadc_dbg("executor: policy table %d default via %s already present", desired->slave_wan_local_table, bbuf);
-                else
-                    hadc_warn("executor: adding default in table %d via %s failed: %s", desired->slave_wan_local_table, bbuf, nl_geterror(ar));
-            } else {
-                char bbuf[INET_ADDRSTRLEN];
-                hadc_ipv4_format(desired->backup_gateway, bbuf, sizeof(bbuf));
-                hadc_info("executor: added default route in table %d via %s (reason=%s)", desired->slave_wan_local_table, bbuf, reason);
-            }
-        } else if (prev && prev->slave_sync_wan && prev->slave_wan_local_via_master && prev->slave_wan_local_table > 0) {
+        /* Optional: slave local-origin policy routing via master. Tear down
+         * the previous rule/route first when the gateway or table changes, or
+         * the NLM_F_EXCL add below would leave the old route installed. */
+        if (prev && prev->slave_sync_wan && prev->slave_wan_local_via_master && prev->slave_wan_local_table > 0) {
             bool need_cleanup = false;
-            if (!desired->slave_sync_wan || !desired->slave_wan_local_via_master || desired->slave_wan_local_table != prev->slave_wan_local_table)
-                need_cleanup = true;
-            else if (desired->backup_gateway.s_addr != prev->backup_gateway.s_addr || desired->backup_gateway.s_addr == 0)
+            if (!desired->slave_sync_wan || !desired->slave_wan_local_via_master ||
+                desired->slave_wan_local_table != prev->slave_wan_local_table ||
+                desired->backup_gateway.s_addr != prev->backup_gateway.s_addr ||
+                desired->backup_gateway.s_addr == 0)
                 need_cleanup = true;
             if (need_cleanup) {
                 if ((ar = nl_rule_set_lookup_table(g_sk, (uint32_t)prev->slave_wan_local_table, 100, false)) < 0)
@@ -2050,6 +2079,52 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
                 }
             }
         }
+        if (desired->slave_sync_wan && desired->slave_wan_local_via_master && desired->slave_wan_local_table > 0 && desired->backup_gateway.s_addr != 0) {
+            if ((ar = nl_rule_set_lookup_table(g_sk, (uint32_t)desired->slave_wan_local_table, 100, true)) < 0)
+                hadc_warn("executor: adding policy rule for table %d failed: %s", desired->slave_wan_local_table, nl_geterror(ar));
+            else
+                hadc_info("executor: ensured policy rule lookup table %d (reason=%s)", desired->slave_wan_local_table, reason);
+            if ((ar = nl_route_add_default_table(g_sk, 0, &desired->backup_gateway, 0, (uint32_t)desired->slave_wan_local_table)) < 0) {
+                char bbuf[INET_ADDRSTRLEN];
+                hadc_ipv4_format(desired->backup_gateway, bbuf, sizeof(bbuf));
+                if (ar == -NLE_EXIST)
+                    hadc_dbg("executor: policy table %d default via %s already present", desired->slave_wan_local_table, bbuf);
+                else
+                    hadc_warn("executor: adding default in table %d via %s failed: %s", desired->slave_wan_local_table, bbuf, nl_geterror(ar));
+            } else {
+                char bbuf[INET_ADDRSTRLEN];
+                hadc_ipv4_format(desired->backup_gateway, bbuf, sizeof(bbuf));
+                hadc_info("executor: added default route in table %d via %s (reason=%s)", desired->slave_wan_local_table, bbuf, reason);
+            }
+        }
+    } else if (prev && prev->add_routes) {
+        /* Route management was turned off: withdraw what we installed so no
+         * stale default/pin/policy route or permanent neighbor is left behind. */
+        const struct in_addr *pvia = default_nexthop(prev);
+        if (pvia->s_addr) {
+            sroute = find_default(rcache, pvia);
+            if (sroute && rtnl_route_delete(g_sk, sroute, 0) == 0)
+                hadc_info("executor: removed default route via %s (routes disabled)",
+                          inet_ntoa(*pvia));
+        }
+        if (prev->backup_route && prev->backup_gateway.s_addr) {
+            sroute = find_default(rcache, &prev->backup_gateway);
+            if (sroute && rtnl_route_delete(g_sk, sroute, 0) == 0)
+                hadc_info("executor: removed backup default route via %s (routes disabled)",
+                          inet_ntoa(prev->backup_gateway));
+        }
+        if (server_needs_pin(prev)) {
+            sroute = find_host_route(rcache, &prev->server_id, &prev->gateway);
+            if (sroute && rtnl_route_delete(g_sk, sroute, 0) == 0)
+                hadc_info("executor: removed server pin /32 (routes disabled)");
+        }
+        if (prev->slave_wan_local_table > 0 && prev->backup_gateway.s_addr) {
+            (void)nl_route_del_default_table(g_sk, (uint32_t)prev->slave_wan_local_table,
+                                             &prev->backup_gateway);
+            (void)nl_rule_set_lookup_table(g_sk, (uint32_t)prev->slave_wan_local_table, 100, false);
+        }
+        if (prev->gateway.s_addr && prev->gw_mac_valid)
+            delete_gw_neigh(ifindex, &prev->gateway);
     }
 
     /* Install the mark/NOTRACK chains before any steering route: once a split

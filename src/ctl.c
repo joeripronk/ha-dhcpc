@@ -122,7 +122,7 @@ static json_t *status_object(hadc_ctx_t *ctx)
         }
         json_array_append_new(cluster,
             json_pack("{s:s, s:b, s:o}", "interface", ci->interface, "owned",
-                      ((ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) || ctx->role == HADC_ROLE_PROMOTING), "addresses", addrs));
+                       (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING), "addresses", addrs));
     }
     json_object_set_new(o, "cluster_addresses", cluster);
     json_object_set_new(o, "executor", hadc_executor_status());
@@ -163,6 +163,10 @@ static int ctl_pending_add(int fd, long long deadline_ms)
     }
     return -1;
 }
+
+/* Queue a reply for nonblocking delivery by hadc_ctl_step(). Small replies
+ * fall back to an immediate write if no pending slot is free. */
+static void ctl_reply_deferred(int fd, const char *txt, int *deferred);
 
 static void handle_command(hadc_ctx_t *ctx, const char *line, int reply_fd, int *deferred)
 {
@@ -227,9 +231,7 @@ static void handle_command(hadc_ctx_t *ctx, const char *line, int reply_fd, int 
     } else if (!strcmp(cmd, "status")) {
         char *txt = hadc_ctl_status_json(ctx);
         if (txt) {
-            char nl = '\n';
-            (void)!write(reply_fd, txt, strlen(txt));
-            (void)!write(reply_fd, &nl, 1);
+            ctl_reply_deferred(reply_fd, txt, deferred);
             free(txt);
             reply = NULL;
         }
@@ -243,10 +245,9 @@ static void handle_command(hadc_ctx_t *ctx, const char *line, int reply_fd, int 
         } else if (hadc_conf_reload(ctx, "ctl_update") != 0) {
             reply = "{\"ok\":false,\"error\":\"reload failed; config in use unchanged\"}";
         } else {
-            char out[192], nl = '\n';
+            char out[192];
             snprintf(out, sizeof(out), "{\"ok\":true,\"conf_sha256\":\"%s\"}", ctx->conf.sha256);
-            (void)!write(reply_fd, out, strlen(out));
-            (void)!write(reply_fd, &nl, 1);
+            ctl_reply_deferred(reply_fd, out, deferred);
             reply = NULL;
             hadc_cluster_push_conf(ctx, NULL);
         }
@@ -329,16 +330,22 @@ static void handle_command(hadc_ctx_t *ctx, const char *line, int reply_fd, int 
             hadc_info("ctl shutdown: graceful restart active, shutting down without handoff/teardown");
             ctx->shutting_down = true;
             ctx->running = false;
-        } else if ((ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) && hadc_cluster_handoff(ctx)) {
+        } else if (force) {
+            hadc_warn("ctl shutdown: shutting down without handoff");
+            ctx->shutting_down = true;
+            ctx->running = false;
+        } else if (ctx->role != HADC_ROLE_MASTER && ctx->role != HADC_ROLE_PROMOTING) {
+            /* A slave/demoting node has nothing to hand off; stop normally. */
+            hadc_info("ctl shutdown: not master, shutting down");
+            ctx->shutting_down = true;
+            ctx->running = false;
+        } else if (hadc_cluster_handoff(ctx)) {
             hadc_info("ctl shutdown: handed off before shutdown");
             ctx->shutting_down = true;
             ctx->running = false;
-        } else if (force) {
-            hadc_warn("ctl shutdown: no live peer available for handoff; shutting down without handoff");
-            ctx->shutting_down = true;
-            ctx->running = false;
         } else {
-            hadc_warn("ctl shutdown: no live peer available for handoff; shutdown cancelled (use 'shutdown now' or 'kill')");
+            hadc_warn("ctl shutdown: no live peer available for handoff, shutdown cancelled "
+                      "(use 'shutdown now' or 'kill')");
             reply = "{\"ok\":false,\"error\":\"no live peer for handoff\"}";
         }
     } else {
@@ -347,8 +354,15 @@ static void handle_command(hadc_ctx_t *ctx, const char *line, int reply_fd, int 
     }
     if (reply) {
         char buf[128];
-        snprintf(buf, sizeof(buf), "%s\n", reply);
-        (void)!write(reply_fd, buf, strlen(buf));
+        snprintf(buf, sizeof(buf), "%s", reply);
+        if (ctx->shutting_down || !ctx->running) {
+            /* The main loop may exit before hadc_ctl_step can drain a deferred
+             * reply (e.g. a shutdown command), so write it now. */
+            (void)!write(reply_fd, buf, strlen(buf));
+            (void)!write(reply_fd, "\n", 1);
+        } else {
+            ctl_reply_deferred(reply_fd, buf, deferred);
+        }
     }
 }
 
@@ -534,6 +548,32 @@ static void ctl_pending_release(ctl_pending_t *p)
     p->off = 0;
     close(p->fd);
     p->fd = -1;
+}
+
+static void ctl_reply_deferred(int fd, const char *txt, int *deferred)
+{
+    if (ctl_pending_add(fd, hadc_now_ms() + CTL_COMPARE_TIMEOUT_MS) == 0) {
+        for (size_t i = 0; i < CTL_PENDING_MAX; i++) {
+            ctl_pending_t *p = &g_pending[i];
+            if (p->fd != fd || p->reply)
+                continue;
+            size_t len = strlen(txt);
+            char *buf = malloc(len + 2);
+            if (buf) {
+                memcpy(buf, txt, len);
+                buf[len] = '\n';
+                buf[len + 1] = '\0';
+                p->reply = buf;
+                *deferred = 1;
+                return;
+            }
+            ctl_pending_release(p);
+            return; /* fd closed; do not write to a possibly reused descriptor */
+        }
+    }
+    /* No slot / out of memory: best-effort single nonblocking write. */
+    (void)!write(fd, txt, strlen(txt));
+    (void)!write(fd, "\n", 1);
 }
 
 static char *compare_reply_json(hadc_ctx_t *ctx, bool done)

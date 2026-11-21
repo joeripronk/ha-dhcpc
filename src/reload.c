@@ -221,8 +221,9 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
         hadc_err("reload(%s): control socket rebind failed; keeping the config in use", why);
         restore_conf(ctx, &prev);
         arm_maint_timer(ctx);
-        if (transport)
-            (void)hadc_cluster_rebind(ctx); /* return the transport to the previous binding */
+        if (transport && hadc_cluster_rebind(ctx) != 0)
+            hadc_err("reload(%s): rollback cluster rebind failed; transport may not "
+                     "match the restored config", why);
         return -1;
     }
 

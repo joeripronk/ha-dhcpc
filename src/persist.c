@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,9 @@
 #include "internal.h"
 
 static char g_path[HADC_PATH_MAX];
+/* Set by a failed maintenance-offloaded write; reported by the next save call
+ * so callers are not told a failed fsync/rename succeeded. */
+static volatile sig_atomic_t g_async_write_failed;
 
 int hadc_persist_init(hadc_ctx_t *ctx, const char *path)
 {
@@ -49,13 +53,19 @@ int hadc_persist_load(hadc_ctx_t *ctx, hadc_persist_view_t *out)
     if ((v = json_object_get(root, "master_id")) && json_is_string(v))
         snprintf(out->master_id, sizeof(out->master_id), "%s",
                  json_string_value(v));
-    if ((v = json_object_get(root, "lease_version")) && json_is_integer(v))
+    /* Reject negative values: casting a signed negative to uint64_t would
+     * produce a huge deadline (permanent graceful restart) or version. */
+    if ((v = json_object_get(root, "lease_version")) && json_is_integer(v) &&
+        json_integer_value(v) >= 0)
         out->lease_version = (uint64_t)json_integer_value(v);
-    if ((v = json_object_get(root, "acked_version")) && json_is_integer(v))
+    if ((v = json_object_get(root, "acked_version")) && json_is_integer(v) &&
+        json_integer_value(v) >= 0)
         out->acked_version = (uint64_t)json_integer_value(v);
-    if ((v = json_object_get(root, "graceful_restart_until_ms")) && json_is_integer(v))
+    if ((v = json_object_get(root, "graceful_restart_until_ms")) && json_is_integer(v) &&
+        json_integer_value(v) >= 0)
         out->graceful_restart_until_ms = (uint64_t)json_integer_value(v);
-    if ((v = json_object_get(root, "ospf_seq")) && json_is_integer(v))
+    if ((v = json_object_get(root, "ospf_seq")) && json_is_integer(v) &&
+        json_integer_value(v) >= 0)
         out->ospf_seq = (uint64_t)json_integer_value(v);
     v = json_object_get(root, "ospf_self_lsas");
     if (v && json_is_array(v)) {
@@ -171,7 +181,8 @@ typedef struct {
 static void persist_write_task(void *arg)
 {
     persist_write_req_t *r = arg;
-    (void)persist_write_file(r->path, r->json);
+    if (persist_write_file(r->path, r->json) != 0)
+        g_async_write_failed = 1;
     free(r->path);
     free(r->json);
     free(r);
@@ -182,6 +193,9 @@ int hadc_persist_save(hadc_ctx_t *ctx)
     char *json = persist_build_json(ctx);
     if (!json)
         return -1;
+    /* Surface a failure reported by an earlier offloaded write, then clear it. */
+    int async_failed = g_async_write_failed;
+    g_async_write_failed = 0;
     if (hadc_maint_running()) {
         /* Offload the fsync/rename to the maintenance worker; the serialized
          * snapshot above is already consistent, so ordering is preserved. */
@@ -198,9 +212,9 @@ int hadc_persist_save(hadc_ctx_t *ctx)
             free(r);
             return -1;
         }
-        return 0;
+        return async_failed ? -1 : 0;
     }
     int rc = persist_write_file(g_path, json);
     free(json);
-    return rc;
+    return rc < 0 ? rc : (async_failed ? -1 : 0);
 }
