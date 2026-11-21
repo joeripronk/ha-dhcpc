@@ -1585,6 +1585,7 @@ static void manual_route_log(const char *what, const struct in_addr *dst,
 struct manual_scan {
     const hadc_desired_t *d;
     bool seen[HADC_MANUAL_ROUTE_MAX];
+    bool resolved[HADC_MANUAL_ROUTE_MAX]; /* still present, but now ours */
 };
 
 static void manual_scan_cb(struct nl_object *obj, void *p)
@@ -1616,10 +1617,12 @@ static void manual_scan_cb(struct nl_object *obj, void *p)
     bool known = manual_known(&d4, plen, &gw4, &idx);
     if (promised_route(s->d, &d4, plen, &gw4) ||
         hadc_routing_route_owned(&d4, plen, &gw4)) {
-        /* Still in the kernel, just no longer foreign: keep it marked seen so
-         * it is not logged as "removed" when ownership changes. */
-        if (known)
+        /* Still in the kernel, just no longer foreign: mark it resolved so it
+         * leaves the manual list without a false "removed" event. */
+        if (known) {
             s->seen[idx] = true;
+            s->resolved[idx] = true;
+        }
         return;
     }
     if (known) {
@@ -1647,15 +1650,17 @@ static void check_manual_routes_locked(struct nl_cache *rcache, const hadc_desir
     s.d = d;
     nl_cache_foreach(rcache, manual_scan_cb, &s);
     for (size_t i = 0; i < g_n_manual; ) {
-        if (s.seen[i]) {
+        if (!s.seen[i]) {
+            manual_route_log("removed", &g_manual[i].dst, g_manual[i].plen, &g_manual[i].gw);
+            g_manual_removed++;
+        } else if (!s.resolved[i]) {
             i++;
             continue;
         }
-        manual_route_log("removed", &g_manual[i].dst, g_manual[i].plen, &g_manual[i].gw);
         g_manual[i] = g_manual[g_n_manual - 1];
         s.seen[i] = s.seen[g_n_manual - 1];
+        s.resolved[i] = s.resolved[g_n_manual - 1];
         g_n_manual--;
-        g_manual_removed++;
     }
 }
 
@@ -1782,6 +1787,13 @@ void hadc_executor_verify_routes(const char *reason)
 {
     struct nl_cache *rcache = NULL;
     hadc_maint_lock();
+    /* Before the first declarative apply there is no promise to compare
+     * against: routes left in the kernel by a previous instance are ours,
+     * not manual additions. */
+    if (!g_applied_valid) {
+        hadc_maint_unlock();
+        return;
+    }
     if (g_sk && hadc_nl_alloc_caches(g_sk, NULL, NULL, &rcache, NULL) == 0 && rcache) {
         check_manual_routes_locked(rcache, g_applied_valid ? &g_applied : NULL);
         if (reason)
