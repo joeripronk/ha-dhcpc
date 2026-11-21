@@ -544,8 +544,11 @@ static void cb_retention(void *arg, bool entered)
     hadc_executor_desired(ctx, &ctx->lease, &desired);
     hadc_executor_apply(ctx, &desired, entered ? "RETAINED-ENTER" : "RETAINED-EXIT");
     hadc_routing_reconcile(ctx, entered ? "retention-enter" : "retention-exit");
-    ctx->acked_version = ctx->lease.version;
-    hadc_cluster_push_state(ctx, &ctx->lease);
+        ctx->acked_version = ctx->lease.version;
+        /* Refresh the conntrack worker's config/lease snapshot: it classifies
+         * owned flows from that snapshot, not from ctx (which it cannot lock). */
+        hadc_conntrack_notify_lease(ctx);
+        hadc_cluster_push_state(ctx, &ctx->lease);
     hadc_persist_save(ctx);
 }
 

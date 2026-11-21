@@ -716,6 +716,8 @@ static void prefix_collect_cb(struct nl_object *obj, void *p)
 
     if (c->n >= sizeof(c->out) / sizeof(c->out[0]))
         return;
+    if (rtnl_route_get_table(r) != RT_TABLE_MAIN)
+        return;
     if (rtnl_route_get_type(r) != RTN_UNICAST)
         return;
     if (!dst || nl_addr_get_family(dst) != AF_INET || nl_addr_get_len(dst) != 4 ||
@@ -2713,6 +2715,8 @@ static void default_route_scan_cb(struct nl_object *obj, void *p)
     struct nl_addr *dst = rtnl_route_get_dst(r);
 
     if (m->any)
+        return;
+    if (rtnl_route_get_table(r) != RT_TABLE_MAIN)
         return;
     if (rtnl_route_get_type(r) != RTN_UNICAST)
         return;

@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +15,6 @@
 #include "internal.h"
 
 static char g_path[HADC_PATH_MAX];
-/* Set by a failed maintenance-offloaded write; reported by the next save call
- * so callers are not told a failed fsync/rename succeeded. */
-static volatile sig_atomic_t g_async_write_failed;
 
 int hadc_persist_init(hadc_ctx_t *ctx, const char *path)
 {
@@ -181,8 +177,10 @@ typedef struct {
 static void persist_write_task(void *arg)
 {
     persist_write_req_t *r = arg;
+    /* No caller consumes hadc_persist_save()'s result, so surface the failure
+     * here (persist_write_file also logs the specific reason). */
     if (persist_write_file(r->path, r->json) != 0)
-        g_async_write_failed = 1;
+        hadc_err("persist: offloaded write of %s failed", r->path);
     free(r->path);
     free(r->json);
     free(r);
@@ -193,9 +191,6 @@ int hadc_persist_save(hadc_ctx_t *ctx)
     char *json = persist_build_json(ctx);
     if (!json)
         return -1;
-    /* Surface a failure reported by an earlier offloaded write, then clear it. */
-    int async_failed = g_async_write_failed;
-    g_async_write_failed = 0;
     if (hadc_maint_running()) {
         /* Offload the fsync/rename to the maintenance worker; the serialized
          * snapshot above is already consistent, so ordering is preserved. */
@@ -212,9 +207,9 @@ int hadc_persist_save(hadc_ctx_t *ctx)
             free(r);
             return -1;
         }
-        return async_failed ? -1 : 0;
+        return 0;
     }
     int rc = persist_write_file(g_path, json);
     free(json);
-    return rc < 0 ? rc : (async_failed ? -1 : 0);
+    return rc;
 }

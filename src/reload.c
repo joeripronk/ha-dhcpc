@@ -110,6 +110,9 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
         next.dhcp.rediscover_in_retention != ctx->conf.dhcp.rediscover_in_retention ||
         strcmp(next.lease_file, ctx->conf.lease_file) != 0;
     int restart_only = next.dhcp.n_request_options != ctx->conf.dhcp.n_request_options ||
+        (next.dhcp.n_request_options > 0 &&
+         memcmp(next.dhcp.request_options, ctx->conf.dhcp.request_options,
+                next.dhcp.n_request_options * sizeof(next.dhcp.request_options[0])) != 0) ||
         strcmp(next.apply.dns_hook, ctx->conf.apply.dns_hook) != 0;
     /* read at use time from the merged conf, so swapping it is enough */
     int role_timers = next.default_role_master != ctx->conf.default_role_master ||

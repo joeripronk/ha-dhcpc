@@ -85,6 +85,13 @@ static void ping_ready(hadc_ctx_t *ctx, int fd)
     uint8_t buf[1024];
 
     hadc_maint_lock(); /* ping globals are shared with the maintenance worker (tick) */
+    /* The worker may have stopped the probe and closed/reused this fd after the
+     * main loop copied the callback entry. Under the lock, verify it is still
+     * ours before touching it. */
+    if (g_fd < 0 || fd != g_fd) {
+        hadc_maint_unlock();
+        return;
+    }
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n < 0) {

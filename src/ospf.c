@@ -332,6 +332,14 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
                 !json_is_integer(jt) || !json_is_integer(ji) ||
                 !json_is_integer(js) || !json_is_integer(ja))
                 continue;
+            json_int_t age = json_integer_value(ja);
+            /* A negative or out-of-range age would make originated land in the
+             * future and keep the LSA "fresh" forever. */
+            if (age < 0 || age > OSPF_LSA_MAXAGE ||
+                json_integer_value(jt) < 0 || json_integer_value(jt) > 255 ||
+                json_integer_value(js) < 0 || json_integer_value(js) > UINT32_MAX ||
+                json_integer_value(ji) < 0 || json_integer_value(ji) > UINT32_MAX)
+                continue;
             const char *hx = json_string_value(jb);
             size_t hxlen = strlen(hx);
             /* full[] below holds hdr + body; a larger body would overflow it */

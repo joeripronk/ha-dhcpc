@@ -568,7 +568,8 @@ static void ctl_reply_deferred(int fd, const char *txt, int *deferred)
                 return;
             }
             ctl_pending_release(p);
-            return; /* fd closed; do not write to a possibly reused descriptor */
+            *deferred = 1; /* slot owns/closed the fd; ctl_ready must not close again */
+            return;
         }
     }
     /* No slot / out of memory: best-effort single nonblocking write. */

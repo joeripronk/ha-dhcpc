@@ -46,21 +46,32 @@ static json_t *parse_scalar(yaml_node_t *n)
             !strcmp(s, "off") || !strcmp(s, "Off") || !strcmp(s, "OFF"))
             return json_false();
         char *end;
+        /* Out-of-range numbers must not silently clamp to LLONG_MAX/DBL_MAX:
+         * keep them as strings so schema validation reports a type error. */
+        errno = 0;
         long long iv = strtoll(s, &end, 10);
-        if (*s && *end == '\0')
+        if (errno != ERANGE && *s && *end == '\0')
             return json_integer(iv);
+        errno = 0;
         double dv = strtod(s, &end);
-        if (*s && *end == '\0')
+        if (errno != ERANGE && *s && *end == '\0')
             return json_real(dv);
     }
     return json_string(s);
 }
 
-static json_t *parse_node(yaml_document_t *doc, yaml_node_t *n)
+/* Bound recursion: a self-referential YAML anchor would otherwise recurse
+ * until the stack overflows. */
+#define YAML_PARSE_MAX_DEPTH 64
+static int g_yaml_parse_depth;
+
+static json_t *parse_node_inner(yaml_document_t *doc, yaml_node_t *n)
 {
     yaml_node_pair_t *pair;
     yaml_node_item_t *item;
 
+    if (!n)
+        return json_null();
     switch (n->type) {
     case YAML_SCALAR_NODE:
         return parse_scalar(n);
@@ -87,6 +98,16 @@ static json_t *parse_node(yaml_document_t *doc, yaml_node_t *n)
     default:
         return json_null();
     }
+}
+
+static json_t *parse_node(yaml_document_t *doc, yaml_node_t *n)
+{
+    if (!n || g_yaml_parse_depth >= YAML_PARSE_MAX_DEPTH)
+        return json_null(); /* cyclic/overdeep anchors degrade to null, not a crash */
+    g_yaml_parse_depth++;
+    json_t *r = parse_node_inner(doc, n);
+    g_yaml_parse_depth--;
+    return r;
 }
 
 json_t *hadc_config_read_yaml(const char *path, char *err, size_t errlen)
@@ -207,12 +228,28 @@ int hadc_config_write_text(const char *path, const char *text,
         unlink(tmp);
         return -1;
     }
+    /* Verify the staged file before committing it: a bad digest must never
+     * replace a working config on disk. */
+    if (hadc_config_read_bytes(tmp, HADC_CONF_MAX_BYTES, &bytes, &len, err, errlen) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    if (hadc_config_sha256_bytes(bytes, len, check) != 0 || strcmp(check, sha256) != 0) {
+        snprintf(err, errlen, "config: %s digest mismatch after write (wanted %s, file is %s)",
+                 tmp, sha256, check);
+        free(bytes);
+        unlink(tmp);
+        return -1;
+    }
+    free(bytes);
     if (rename(tmp, path) != 0) {
         snprintf(err, errlen, "config: rename to %s: %s", path, strerror(errno));
         unlink(tmp);
         return -1;
     }
-    /* Fsync the directory so a crash cannot lose the rename itself. */
+    /* Fsync the directory so a crash cannot lose the rename itself. The staged
+     * file already matched its digest, so a failure here only costs durability
+     * of this rename, not correctness of the file contents. */
     char dir[HADC_PATH_MAX];
     snprintf(dir, sizeof(dir), "%s", path);
     char *slash = strrchr(dir, '/');
@@ -230,17 +267,6 @@ int hadc_config_write_text(const char *path, const char *text,
         return -1;
     }
     close(dfd);
-
-    /* verify: the file on disk must digest to what we were told it would */
-    if (hadc_config_read_bytes(path, HADC_CONF_MAX_BYTES, &bytes, &len, err, errlen) != 0)
-        return -1;
-    if (hadc_config_sha256_bytes(bytes, len, check) != 0 || strcmp(check, sha256) != 0) {
-        snprintf(err, errlen, "config: %s digest mismatch after write (wanted %s, file is %s)",
-                 path, sha256, check);
-        free(bytes);
-        return -1;
-    }
-    free(bytes);
     return 0;
 }
 
@@ -559,6 +585,10 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
     }
 
     json_t *c = json_object_get(root, "cluster");
+    if (c && !json_is_null(c) && !json_is_object(c)) {
+        snprintf(err, errlen, "config: cluster must be an object");
+        goto derr;
+    }
     if (get_int(c ? c : root, "port", &v, 4227, false, "cluster")) goto derr;
     if (v < 1 || v > 65535) {
         snprintf(err, errlen, "config: cluster.port out of range 1..65535");
@@ -714,6 +744,10 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
     }
 
     json_t *d = json_object_get(root, "dhcp");
+    if (d && !json_is_null(d) && !json_is_object(d)) {
+        snprintf(err, errlen, "config: dhcp must be an object");
+        goto derr;
+    }
     const char *ret = "forever";
     json_t *rv = d ? json_object_get(d, "retention") : NULL;
     if (rv && !json_is_null(rv) && !json_is_string(rv)) {
@@ -778,6 +812,10 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
     }
 
     json_t *a = json_object_get(root, "apply");
+    if (a && !json_is_null(a) && !json_is_object(a)) {
+        snprintf(err, errlen, "config: apply must be an object");
+        goto derr;
+    }
     if (a) {
         if (get_bool(a, "routes", &out->apply.routes, true)) goto derr;
     } else {
@@ -1026,9 +1064,12 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
             if (!ifs)
                 ifs = json_object_get(o, "interface");
             if (ifs && json_is_string(ifs)) {
-                if (out->ospf.n_interfaces < HADC_CLUSTER_IF_MAX)
-                    snprintf(out->ospf.interfaces[out->ospf.n_interfaces++], HADC_IFNAME_MAX, "%s",
-                             json_string_value(ifs));
+                if (out->ospf.n_interfaces >= HADC_CLUSTER_IF_MAX) {
+                    snprintf(err, errlen, "config: too many ospf.interfaces entries");
+                    goto derr;
+                }
+                snprintf(out->ospf.interfaces[out->ospf.n_interfaces++], HADC_IFNAME_MAX, "%s",
+                         json_string_value(ifs));
             } else if (ifs && json_is_array(ifs)) {
                 json_t *e;
                 size_t idx;

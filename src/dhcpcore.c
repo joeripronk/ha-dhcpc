@@ -270,6 +270,12 @@ int hadc_dhcpcore_start(hadc_ctx_t *ctx)
     for (int i = 0; i < nfds; i++) {
         if (hadc_loop_add(ctx, fds[i], core_fd_ready, HADC_FD_ERR_DROP) != 0) {
             hadc_err("dhcpcore: epoll register fd %d failed", fds[i]);
+            /* Unwind the partial registration: a later start() must be able to
+             * re-add the timerfd (EPOLL_CTL_ADD fails with EEXIST otherwise). */
+            for (int j = 0; j < g_n_core_fds; j++)
+                hadc_loop_del(ctx, g_core_fds[j]);
+            g_n_core_fds = 0;
+            hadc_loop_del(ctx, ctx->core_timerfd);
             return -1;
         }
         if (g_n_core_fds < CORE_FDS_MAX)

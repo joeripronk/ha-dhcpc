@@ -456,8 +456,8 @@ static void select_backup_gateway(hadc_ctx_t *ctx)
         hadc_route_scope_t want = (pass == 0)
             ? (prefer_local ? HADC_ROUTE_SCOPE_LOCAL_MASTER : HADC_ROUTE_SCOPE_REMOTE_MASTER)
             : (prefer_local ? HADC_ROUTE_SCOPE_REMOTE_MASTER : HADC_ROUTE_SCOPE_LOCAL_MASTER);
-        if (prefer_local && want == HADC_ROUTE_SCOPE_REMOTE_MASTER)
-            break;
+        /* No early break: if the preferred local master is up but its default
+         * is not yet usable, fall through to a remote fabric master. */
         if (want == HADC_ROUTE_SCOPE_LOCAL_MASTER) {
             const hadc_routing_default_candidate_t *c = &g_rs.local_cand;
             if (c->valid && c->gateway.s_addr != 0) {

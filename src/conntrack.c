@@ -239,6 +239,12 @@ struct hadc_conntrack {
     hadc_role_t role;
     char self[HADC_NODE_ID_MAX];
     char interface[HADC_IFNAME_MAX];
+    /* Snapshot of the config/lease fields the worker reads, so it never has
+     * to touch ctx (written by the main thread under other locks). */
+    char managed_ifaces[HADC_CLUSTER_IF_MAX][HADC_IFNAME_MAX];
+    size_t n_managed_ifaces;
+    struct in_addr base_addrs[HADC_CT_MAX_OWNED];
+    size_t n_base_addrs;
     struct in_addr self_sync;
     hadc_ct_peer_t peers[HADC_MEMBERS_MAX];
     size_t n_peers;
@@ -382,32 +388,24 @@ static void add_owned_addr_locked(struct hadc_conntrack *ct, struct in_addr a)
 
 static bool is_managed_ifname(const struct hadc_conntrack *ct, hadc_ctx_t *ctx, const char *ifname)
 {
-    if (!ifname || !*ifname)
+    (void)ctx; /* use only the config snapshot: ctx is written by the main thread */
+    if (!ifname || !*ifname || !ct)
         return false;
-    if (ctx && !strcmp(ifname, ctx->conf.interface))
+    if (ct->interface[0] && !strcmp(ifname, ct->interface))
         return true;
-    if (ct && ct->interface[0] && !strcmp(ifname, ct->interface))
-        return true;
-    if (ctx) {
-        for (size_t i = 0; i < ctx->conf.cluster.n_ifaces; i++)
-            if (!strcmp(ifname, ctx->conf.cluster.ifaces[i].interface))
-                return true;
-    }
+    for (size_t i = 0; i < ct->n_managed_ifaces; i++)
+        if (!strcmp(ifname, ct->managed_ifaces[i]))
+            return true;
     return false;
 }
 
 static void rebuild_owned_base_locked(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
 {
+    (void)ctx; /* use only the config snapshot */
     ct->n_owned = 0;
     /* VIP/cluster addresses and current lease/public address are always managed. */
-    if (ctx) {
-        for (size_t i = 0; i < ctx->conf.cluster.n_ifaces && ct->n_owned < HADC_CT_MAX_OWNED; i++) {
-            const hadc_cluster_if_t *ci = &ctx->conf.cluster.ifaces[i];
-            for (size_t j = 0; j < ci->n_addrs && ct->n_owned < HADC_CT_MAX_OWNED; j++)
-                add_owned_addr_locked(ct, ci->addrs[j].address);
-        }
-        add_owned_addr_locked(ct, ctx->lease.address);
-    }
+    for (size_t i = 0; i < ct->n_base_addrs && ct->n_owned < HADC_CT_MAX_OWNED; i++)
+        add_owned_addr_locked(ct, ct->base_addrs[i]);
 }
 
 static void refresh_owned_addrs_getifaddrs(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
@@ -565,12 +563,27 @@ static void ct_debug_entry(const struct hadc_conntrack *ct, const char *tag, con
 static void ct_entry_log_tuple(char *buf, size_t buflen, const hadc_ct_entry_v1_t *e);
 
 static bool same_tuple(const hadc_ct_entry_v1_t *a, const hadc_ct_entry_v1_t *b);
+static int send_json_msg(struct hadc_conntrack *ct, hadc_ct_peer_t *p, uint8_t type,
+                         uint16_t flags, json_t *obj);
+
+/* Tell peers an in-progress snapshot was aborted so they don't wait forever
+ * for SNAPSHOT_END or prune from an incomplete view. */
+static void notify_snapshot_abort(struct hadc_conntrack *ct)
+{
+    for (size_t i = 0; i < ct->n_peers; i++) {
+        hadc_ct_peer_t *p = &ct->peers[i];
+        if (!p->snapshot_active)
+            continue;
+        (void)send_json_msg(ct, p, HADC_CT_MSG_ERROR, HADC_CT_F_SNAPSHOT, json_object());
+    }
+}
 static void master_queue_entry_all(struct hadc_conntrack *ct, uint8_t type, const hadc_ct_entry_v1_t *e, const hadc_ct_peer_t *exclude);
 
 static void ctnl_abort_dump(struct hadc_conntrack *ct)
 {
     if (!ct || !ct->ctnl_dump_pending)
         return;
+    notify_snapshot_abort(ct);
     for (size_t i = 0; i < ct->n_peers; i++) {
         if (ct->peers[i].snapshot_active) {
             ct->peers[i].snapshot_active = false;
@@ -1654,6 +1667,18 @@ static void snapshot_config_locked(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
     ct->role = ctx->role;
     snprintf(ct->self, sizeof(ct->self), "%s", ctx->conf.self);
     snprintf(ct->interface, sizeof(ct->interface), "%s", ctx->conf.interface);
+    ct->n_managed_ifaces = 0;
+    for (size_t i = 0; i < ctx->conf.cluster.n_ifaces && ct->n_managed_ifaces < HADC_CLUSTER_IF_MAX; i++)
+        snprintf(ct->managed_ifaces[ct->n_managed_ifaces++], HADC_IFNAME_MAX, "%s",
+                 ctx->conf.cluster.ifaces[i].interface);
+    ct->n_base_addrs = 0;
+    for (size_t i = 0; i < ctx->conf.cluster.n_ifaces && ct->n_base_addrs < HADC_CT_MAX_OWNED; i++) {
+        const hadc_cluster_if_t *ci = &ctx->conf.cluster.ifaces[i];
+        for (size_t j = 0; j < ci->n_addrs && ct->n_base_addrs < HADC_CT_MAX_OWNED; j++)
+            ct->base_addrs[ct->n_base_addrs++] = ci->addrs[j].address;
+    }
+    if (ct->n_base_addrs < HADC_CT_MAX_OWNED)
+        ct->base_addrs[ct->n_base_addrs++] = ctx->lease.address;
     ct->self_sync.s_addr = 0;
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         if (!strcmp(ctx->conf.members[i].id, ctx->conf.self)) {
@@ -1992,6 +2017,18 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
         return;
     }
     if (h->type == HADC_CT_MSG_KEEPALIVE) return;
+    if (h->type == HADC_CT_MSG_ERROR && (ntohs(h->flags) & HADC_CT_F_SNAPSHOT)) {
+        /* Master aborted a dump: leave snapshot state without pruning from an
+         * incomplete view, and ask for a fresh one on the next opportunity. */
+        if (ct->role == HADC_ROLE_SLAVE) {
+            ct->rx_snapshot_active = false;
+            ct->compare_in_progress = false;
+            ct->compare_requested = false;
+            p->need_resync = true;
+            hadc_dbg("conntrack: snapshot aborted by %s; will request resync", p->id);
+        }
+        return;
+    }
     if (h->type == HADC_CT_MSG_SNAPSHOT_BEGIN) {
         if (ct->role == HADC_ROLE_SLAVE) {
             ct->rx_snapshot_active = true;
@@ -2120,7 +2157,12 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                         if (existed)
                             ct->compare_matched++; /* agreed removal */
                     } else if (existed) {
-                        ct->compare_matched++;
+                        /* Tuple equality alone is not agreement: a same-tuple
+                         * entry with different NAT/status is a divergence. */
+                        if (!ct_entry_significant_change(&before->e, e))
+                            ct->compare_matched++;
+                        else
+                            ct->compare_missing_on_slave++;
                     } else {
                         ct->compare_missing_on_slave++;
                     }
@@ -2453,6 +2495,7 @@ static void *conntrack_thread_main(void *arg)
                         ct->st.resync_count++;
                     }
                 }
+                notify_snapshot_abort(ct); /* tell the peer to leave snapshot state now */
                 ct->dump_event_count = 0;
                 ct->dump_event_overflow = false;
                 ct->dump_failed = true; /* suppress SNAPSHOT_END: the dump was partial */
@@ -2707,6 +2750,19 @@ void hadc_conntrack_notify_config(hadc_ctx_t *ctx)
 void hadc_conntrack_notify_vip(hadc_ctx_t *ctx)
 {
     hadc_conntrack_notify_config(ctx);
+}
+
+/* Lease change: refresh the worker's owned-address snapshot without probing
+ * helper caches again (that is only needed on config reload). */
+void hadc_conntrack_notify_lease(hadc_ctx_t *ctx)
+{
+    struct hadc_conntrack *ct = ctx ? ctx->conntrack : NULL;
+    if (!ct)
+        return;
+    pthread_mutex_lock(&ct->lock);
+    snapshot_config_locked(ct, ctx);
+    pthread_mutex_unlock(&ct->lock);
+    ct_wake(ct);
 }
 
 /* Synchronously push the replicated shadow table into the kernel.  Used by a
