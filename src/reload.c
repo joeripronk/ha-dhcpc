@@ -104,6 +104,8 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
         (sync_old && sync_new && memcmp(sync_old, sync_new, sizeof(*sync_new)) != 0);
     int ctl = strcmp(next.ctl_socket, ctx->conf.ctl_socket) != 0;
     int interface_changed = strcmp(next.interface, ctx->conf.interface) != 0;
+    int mac_changed = memcmp(next.master_mac, ctx->conf.master_mac,
+                             sizeof(next.master_mac)) != 0;
     int dhcp_knobs = next.dhcp.retention != ctx->conf.dhcp.retention ||
         next.dhcp.rate_limit_ms != ctx->conf.dhcp.rate_limit_ms ||
         next.dhcp.renew_retry_interval_s != ctx->conf.dhcp.renew_retry_interval_s ||
@@ -176,6 +178,8 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
         n += (size_t)snprintf(changes + n, sizeof(changes) - n, "%sctl_socket", n ? " " : "");
     if (interface_changed)
         n += (size_t)snprintf(changes + n, sizeof(changes) - n, "%sinterface", n ? " " : "");
+    if (mac_changed)
+        n += (size_t)snprintf(changes + n, sizeof(changes) - n, "%sdhcp_mac", n ? " " : "");
     if (dhcp_knobs)
         n += (size_t)snprintf(changes + n, sizeof(changes) - n, "%sdhcp", n ? " " : "");
     if (next.n_members != ctx->conf.n_members)
@@ -210,6 +214,8 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
     hadc_log_set_level(ctx->conf.loglevel);
     hadc_info("reload(%s): %s -> %s", why, ctx->conf.base_path, changes);
     hadc_validate_demote_route_config(ctx, why ? why : "reload");
+    if (mac_changed || interface_changed)
+        (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
 
     /* Cluster maintenance cadence depends on election deadline (heartbeat send
      * rate is driven by the hb thread and reads conf each tick). */

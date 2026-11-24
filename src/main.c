@@ -1250,6 +1250,7 @@ int main(int argc, char **argv)
         return 1;
     }
     hadc_log_set_level(ctx->conf.loglevel);
+    (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
 
     /* Initial role: obey persisted view, else the designated master in the
      * shared config. */

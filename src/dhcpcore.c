@@ -16,6 +16,7 @@
 #include <sys/timerfd.h>
 
 #include "ha-dhcpc/dhcpcore.h"
+#include "ha-dhcpc/executor.h"
 #include "ha-dhcpc/lease.h"
 #include "ha-dhcpc/log.h"
 #include "internal.h"
@@ -200,6 +201,7 @@ int hadc_dhcpcore_start(hadc_ctx_t *ctx)
     if (g_running)
         return 0;
 
+    (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
     g_ctx = ctx;
 
     if (!g_core_dhcp_started) {
@@ -355,6 +357,7 @@ int hadc_dhcpcore_restart(hadc_ctx_t *ctx)
         hadc_loop_del(ctx, g_core_fds[i]);
     g_n_core_fds = 0;
 
+    (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
     int refused = dhcp_core_restart(ctx->conf.interface, ctx->conf.lease_file) != 0;
     if (!refused)
         snprintf(g_lease_db, sizeof(g_lease_db), "%s", ctx->conf.lease_file);

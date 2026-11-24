@@ -111,6 +111,10 @@ json_t *hadc_executor_status(void);
  * speak DHCP. */
 int hadc_executor_link_up(const char *ifname);
 
+/* Verify that ifname's hardware address equals the configured DHCP client
+ * MAC; set it when it differs. INFO is logged only when the MAC is changed. */
+int hadc_executor_ensure_mac(const char *ifname, const uint8_t mac[HADC_MAC_LEN]);
+
 /* Remove any nft egress block installed for slave isolation on ifname. */
 void hadc_executor_clear_slave_isolation(const char *ifname);
 

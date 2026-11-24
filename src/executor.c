@@ -2948,6 +2948,53 @@ int hadc_executor_link_up(const char *ifname)
     return rc;
 }
 
+static void mac_format(const uint8_t mac[HADC_MAC_LEN], char *out, size_t outlen)
+{
+    snprintf(out, outlen, "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+int hadc_executor_ensure_mac(const char *ifname, const uint8_t mac[HADC_MAC_LEN])
+{
+    struct ifreq ifr;
+    uint8_t cur[HADC_MAC_LEN];
+    char want[32], have[32];
+    int ctl, rc = -1;
+
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    ctl = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ctl < 0) {
+        hadc_warn("executor: MAC check socket failed: %s", strerror(errno));
+        return -1;
+    }
+    if (ioctl(ctl, SIOCGIFHWADDR, &ifr) != 0) {
+        hadc_warn("executor: cannot read MAC of %s: %s", ifname, strerror(errno));
+        goto out;
+    }
+    memcpy(cur, ifr.ifr_hwaddr.sa_data, sizeof(cur));
+    if (hadc_mac_equal(cur, mac)) {
+        rc = 0;
+        goto out;
+    }
+
+    mac_format(cur, have, sizeof(have));
+    mac_format(mac, want, sizeof(want));
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    ifr.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+    memcpy(ifr.ifr_hwaddr.sa_data, mac, HADC_MAC_LEN);
+    if (ioctl(ctl, SIOCSIFHWADDR, &ifr) != 0) {
+        hadc_warn("executor: cannot set MAC of %s to %s: %s", ifname, want, strerror(errno));
+        goto out;
+    }
+    hadc_info("executor: set %s MAC from %s to %s", ifname, have, want);
+    rc = 0;
+out:
+    close(ctl);
+    return rc;
+}
+
 struct default_route_scan {
     bool any;
 };

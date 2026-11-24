@@ -57,6 +57,7 @@
 #define OSPF_MAX_LSRX 64
 #define OSPF_MAX_LSREQ 64
 #define OSPF_RXMT_INTERVAL 5
+#define OSPF_FULL_TIMEOUT_S 3
 
 #define HADC_OSPF_MAX_LEARNED_ROUTES 128
 
@@ -117,6 +118,8 @@ typedef struct {
     nbr_state_t state;
     time_t last_hello;
     time_t dead_at;
+    time_t adjacency_since;
+    bool adjacency_warned;
     bool in_use;
     bool lsa_sync_sent;
     unsigned ifindex;
@@ -798,6 +801,54 @@ static void nbr_reset_exchange(ospf_neighbor_t *n)
     n->dd_tx_offset = 0;
 }
 
+static const char *ospf_ifname(unsigned ifindex)
+{
+    for (size_t i = 0; i < g_ospf.n_ifaces; i++)
+        if (g_ospf.ifaces[i].ifindex == ifindex)
+            return g_ospf.ifaces[i].name;
+    return "?";
+}
+
+static const char *nbr_state_name(nbr_state_t s)
+{
+    switch (s) {
+    case NSTATE_DOWN:     return "Down";
+    case NSTATE_INIT:     return "Init";
+    case NSTATE_2WAY:     return "2-Way";
+    case NSTATE_EXSTART:  return "ExStart";
+    case NSTATE_EXCHANGE: return "Exchange";
+    case NSTATE_LOADING:  return "Loading";
+    case NSTATE_FULL:     return "Full";
+    }
+    return "?";
+}
+
+static void nbr_set_state(ospf_neighbor_t *n, nbr_state_t next)
+{
+    nbr_state_t old = n->state;
+    if (old == next)
+        return;
+    n->state = next;
+
+    if (next == NSTATE_EXSTART) {
+        n->adjacency_since = time(NULL);
+        n->adjacency_warned = false;
+    } else if (next == NSTATE_FULL || next == NSTATE_DOWN) {
+        n->adjacency_since = 0;
+        n->adjacency_warned = false;
+    }
+
+    char ridbuf[INET_ADDRSTRLEN], ipbuf[INET_ADDRSTRLEN];
+    u32_to_rid(n->router_id, ridbuf, sizeof(ridbuf));
+    hadc_ipv4_format(n->ip, ipbuf, sizeof(ipbuf));
+    if (next == NSTATE_FULL)
+        hadc_info("ospf: neighbor %s (%s) on %s -> %s", ridbuf, ipbuf,
+                  ospf_ifname(n->ifindex), nbr_state_name(next));
+    else
+        hadc_dbg("ospf: neighbor %s (%s) on %s -> %s", ridbuf, ipbuf,
+                 ospf_ifname(n->ifindex), nbr_state_name(next));
+}
+
 static void nbr_lsrx_add(ospf_neighbor_t *n, const ospf_lsa_hdr_t *h)
 {
     for (size_t i = 0; i < OSPF_MAX_LSRX; i++) {
@@ -1278,7 +1329,7 @@ static void send_lsreq_missing(ospf_neighbor_t *n, const uint8_t *pkt, size_t le
     }
     if (added) {
         if (n->state == NSTATE_EXCHANGE)
-            n->state = NSTATE_LOADING;
+            nbr_set_state(n, NSTATE_LOADING);
         nbr_send_lsreq(n);
     }
 }
@@ -1319,7 +1370,6 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
         if (ntohl(nr) == g_ospf.router_id) { see_self = true; break; }
     }
 
-    nbr_state_t old = n->state;
     n->ip = src;
     n->netmask.s_addr = hello->network_mask;
     n->priority = hello->priority;
@@ -1334,7 +1384,7 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
     if (see_self) {
         if (n->state < NSTATE_2WAY) {
             nbr_reset_exchange(n);
-            n->state = NSTATE_EXSTART;
+            nbr_set_state(n, NSTATE_EXSTART);
             n->dd_seq = (uint32_t)time(NULL);
             n->dd_master = (g_ospf.router_id > n->router_id);
             nbr_send_dbdesc(n, OSPF_DD_FLAG_I | OSPF_DD_FLAG_M | OSPF_DD_FLAG_MS,
@@ -1342,7 +1392,7 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
         }
     } else {
         nbr_reset_exchange(n);
-        n->state = NSTATE_INIT;
+        nbr_set_state(n, NSTATE_INIT);
         n->dd_seq = 0;
         n->lsa_sync_sent = false;
     }
@@ -1354,20 +1404,6 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
     if (n->state < NSTATE_2WAY)
         n->lsa_sync_sent = false;
 
-    if (n->state != old) {
-        char ridbuf[INET_ADDRSTRLEN]; u32_to_rid(rid, ridbuf, sizeof(ridbuf));
-        const char *sn = n->state == NSTATE_DOWN ? "Down" :
-                         n->state == NSTATE_INIT ? "Init" :
-                         n->state == NSTATE_2WAY ? "2-Way" :
-                         n->state == NSTATE_EXSTART ? "ExStart" :
-                         n->state == NSTATE_EXCHANGE ? "Exchange" :
-                         n->state == NSTATE_LOADING ? "Loading" : "Full";
-        {
-            char sbuf[INET_ADDRSTRLEN];
-            hadc_info("ospf: neighbor %s (%s) on %s -> %s", ridbuf, hadc_ipv4_format(src, sbuf, sizeof(sbuf)),
-                      iface ? iface->name : "?", sn);
-        }
-    }
     (void)two_way;
 }
 
@@ -1438,7 +1474,7 @@ static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, 
             off2 += llen;
         }
         if (sender->state == NSTATE_LOADING && !nbr_has_lsreq(sender)) {
-            sender->state = NSTATE_FULL;
+            nbr_set_state(sender, NSTATE_FULL);
             sender->lsa_sync_sent = true;
         }
     }
@@ -1572,7 +1608,7 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
     if ((flags & OSPF_DD_FLAG_I) && (flags & OSPF_DD_FLAG_M) && (flags & OSPF_DD_FLAG_MS) &&
         g_ospf.router_id < n->router_id) {
         nbr_reset_exchange(n);
-        n->state = NSTATE_EXCHANGE;
+        nbr_set_state(n, NSTATE_EXCHANGE);
         n->dd_master = false;
         n->dd_seq = seq;
         n->dd_last_recv_seq = seq;
@@ -1582,10 +1618,10 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
         send_lsreq_missing(n, pkt, len);
         nbr_send_dbdesc(n, 0, seq, true);
         if (!nbr_has_lsreq(n)) {
-            n->state = NSTATE_FULL;
+            nbr_set_state(n, NSTATE_FULL);
             n->lsa_sync_sent = true;
         } else {
-            n->state = NSTATE_LOADING;
+            nbr_set_state(n, NSTATE_LOADING);
         }
         return;
     }
@@ -1596,15 +1632,15 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
             g_ospf.router_id > n->router_id) {
             /* peer accepted us as master */
             n->dd_master = true;
-            n->state = NSTATE_EXCHANGE;
+            nbr_set_state(n, NSTATE_EXCHANGE);
             n->dd_last_recv_seq = seq;
             send_lsreq_missing(n, pkt, len);
             nbr_send_dbdesc(n, OSPF_DD_FLAG_MS, n->dd_seq, true);
             if (!(flags & OSPF_DD_FLAG_M) && !nbr_has_lsreq(n)) {
-                n->state = NSTATE_FULL;
+                nbr_set_state(n, NSTATE_FULL);
                 n->lsa_sync_sent = true;
             } else if (!(flags & OSPF_DD_FLAG_M)) {
-                n->state = NSTATE_LOADING;
+                nbr_set_state(n, NSTATE_LOADING);
             }
             return;
         } else if (!(flags & OSPF_DD_FLAG_I) && (flags & OSPF_DD_FLAG_MS) &&
@@ -1612,7 +1648,7 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
             /* peer is master */
             n->dd_master = false;
             n->dd_seq = seq;
-            n->state = NSTATE_EXCHANGE;
+            nbr_set_state(n, NSTATE_EXCHANGE);
             /* fall through to exchange handling as slave receiving master's DBD */
         } else {
             /* negotiation mismatch/duplicate; retransmit handled by timer */
@@ -1640,26 +1676,26 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
             }
             if (!(flags & OSPF_DD_FLAG_M)) {
                 if (!nbr_has_lsreq(n)) {
-                    n->state = NSTATE_FULL;
+                    nbr_set_state(n, NSTATE_FULL);
                     n->lsa_sync_sent = true;
                 } else {
-                    n->state = NSTATE_LOADING;
+                    nbr_set_state(n, NSTATE_LOADING);
                 }
             } else {
                 n->dd_seq++;
                 nbr_send_dbdesc(n, OSPF_DD_FLAG_MS, n->dd_seq, true);
-                n->state = nbr_has_lsreq(n) ? NSTATE_LOADING : NSTATE_EXCHANGE;
+                nbr_set_state(n, nbr_has_lsreq(n) ? NSTATE_LOADING : NSTATE_EXCHANGE);
             }
         } else {
             /* slave: reply echoing peer seq; we send our full summary in one DBD (M=0) */
             nbr_send_dbdesc(n, 0, seq, true);
             if (!(flags & OSPF_DD_FLAG_M) && !nbr_has_lsreq(n)) {
-                n->state = NSTATE_FULL;
+                nbr_set_state(n, NSTATE_FULL);
                 n->lsa_sync_sent = true;
             } else if (!(flags & OSPF_DD_FLAG_M)) {
-                n->state = NSTATE_LOADING;
+                nbr_set_state(n, NSTATE_LOADING);
             } else {
-                n->state = nbr_has_lsreq(n) ? NSTATE_LOADING : NSTATE_EXCHANGE;
+                nbr_set_state(n, nbr_has_lsreq(n) ? NSTATE_LOADING : NSTATE_EXCHANGE);
             }
         }
         return;
@@ -1676,7 +1712,7 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
             return;
         }
         nbr_reset_exchange(n);
-        n->state = NSTATE_EXSTART;
+        nbr_set_state(n, NSTATE_EXSTART);
         n->dd_seq = (uint32_t)time(NULL);
         n->dd_master = (g_ospf.router_id > n->router_id);
         nbr_send_dbdesc(n, OSPF_DD_FLAG_I | OSPF_DD_FLAG_M | OSPF_DD_FLAG_MS, n->dd_seq, false);
@@ -2066,6 +2102,21 @@ static void ospf_tick_locked(void)
     }
     expire_neighbors();
 
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (!n->in_use || n->state < NSTATE_EXSTART || n->state >= NSTATE_FULL)
+            continue;
+        if (n->adjacency_since == 0 || n->adjacency_warned ||
+            now - n->adjacency_since < OSPF_FULL_TIMEOUT_S)
+            continue;
+        char ridbuf[INET_ADDRSTRLEN], ipbuf[INET_ADDRSTRLEN];
+        u32_to_rid(n->router_id, ridbuf, sizeof(ridbuf));
+        hadc_warn("ospf: neighbor %s (%s) on %s still in %s after %d s, not Full",
+                  ridbuf, hadc_ipv4_format(n->ip, ipbuf, sizeof(ipbuf)),
+                  ospf_ifname(n->ifindex), nbr_state_name(n->state), OSPF_FULL_TIMEOUT_S);
+        n->adjacency_warned = true;
+    }
+
     if (now - g_ospf.last_hello_sent >= OSPF_HELLO_INTERVAL) {
         for (size_t i = 0; i < g_ospf.n_ifaces; i++)
             send_hello_on(&g_ospf.ifaces[i]);
@@ -2108,7 +2159,7 @@ static void ospf_tick_locked(void)
                 now - n->last_lsreq_sent >= OSPF_RXMT_INTERVAL) {
                 nbr_send_lsreq(n);
                 if (n->state == NSTATE_EXCHANGE)
-                    n->state = NSTATE_LOADING;
+                    nbr_set_state(n, NSTATE_LOADING);
             }
 
             /* retransmit unacked LSAs (simple: resend individual updates) */
@@ -2141,7 +2192,7 @@ static void ospf_tick_locked(void)
             }
 
             if (n->state == NSTATE_LOADING && !nbr_has_lsreq(n)) {
-                n->state = NSTATE_FULL;
+                nbr_set_state(n, NSTATE_FULL);
                 n->lsa_sync_sent = true;
             }
             if (n->state == NSTATE_EXSTART && now - n->last_dbdesc_sent >= OSPF_RXMT_INTERVAL && n->last_dbd_len == 0) {
