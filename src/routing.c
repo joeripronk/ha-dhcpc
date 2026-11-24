@@ -22,6 +22,7 @@
 
 #define HADC_ROUTING_MAX_PREFIXES 64
 #define HADC_ROUTING_MAX_INSTALLED 128
+#define HADC_ROUTING_MAX_KERNEL_ROUTES 1024
 
 typedef struct {
     struct in_addr prefix;
@@ -272,6 +273,79 @@ static int rtmsg_send(int type, unsigned flags, struct in_addr prefix, unsigned 
     return rc;
 }
 
+typedef struct {
+    struct in_addr prefix;
+    unsigned prefixlen;
+} hadc_kernel_route_t;
+
+/* Snapshot the destination of every IPv4 route in the kernel. RTM_GETROUTE with
+ * a single RTA_DST is a host lookup (it answers with a /32 for the queried
+ * address), so it cannot tell us whether a route to a whole network exists. A
+ * dump is required. Callers treat an exact (prefix, prefixlen) match as "a
+ * route to this network already exists", whoever installed it. */
+static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
+{
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0)
+        return 0;
+
+    struct {
+        struct nlmsghdr nh;
+        struct rtmsg rt;
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+    req.nh.nlmsg_type = RTM_GETROUTE;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.nh.nlmsg_seq = 1;
+    req.nh.nlmsg_pid = 0;
+    req.rt.rtm_family = AF_INET;
+    /* rtm_table = RT_TABLE_UNSPEC: dump all tables. */
+
+    struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
+    size_t n = 0;
+    if (sendto(fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) > 0) {
+        char buf[8192];
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        for (;;) {
+            ssize_t len = recv(fd, buf, sizeof(buf), 0);
+            if (len <= 0)
+                break;
+            for (struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+                 NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
+                if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
+                    goto done;
+                if (nh->nlmsg_type != RTM_NEWROUTE || n >= max)
+                    continue;
+                struct rtmsg *rt = NLMSG_DATA(nh);
+                int rem = NLMSG_PAYLOAD(nh, sizeof(struct rtmsg));
+                for (struct rtattr *a = RTM_RTA(rt); RTA_OK(a, rem); a = RTA_NEXT(a, rem)) {
+                    if (a->rta_type == RTA_DST && RTA_PAYLOAD(a) == sizeof(out[0].prefix.s_addr)) {
+                        memcpy(&out[n].prefix.s_addr, RTA_DATA(a), sizeof(out[0].prefix.s_addr));
+                        out[n].prefixlen = rt->rtm_dst_len;
+                        n++;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+done:
+    close(fd);
+    return n;
+}
+
+static bool kernel_route_present(const hadc_kernel_route_t *routes, size_t nroutes,
+                                 struct in_addr prefix, unsigned prefixlen)
+{
+    for (size_t i = 0; i < nroutes; i++) {
+        if (routes[i].prefixlen == prefixlen && routes[i].prefix.s_addr == prefix.s_addr)
+            return true;
+    }
+    return false;
+}
+
 static bool nexthop_reachable_on_fabric(struct in_addr nh, struct ifaddrs *ifas)
 {
     if (nh.s_addr == 0 || !ifas) return false;
@@ -370,9 +444,23 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
         }
     }
 
+    /* Snapshot after removals so routes we just withdrew are not mistaken for
+     * externally owned ones. Any remaining exact destination is left alone. */
+    hadc_kernel_route_t kernel_routes[HADC_ROUTING_MAX_KERNEL_ROUTES];
+    size_t nkernel = nwant ? kernel_routes_snapshot(kernel_routes, HADC_ROUTING_MAX_KERNEL_ROUTES) : 0;
+
     for (size_t j = 0; j < ntodo; j++) {
         if (!todo[j].valid) continue;
         if (g_rs.n_installed >= HADC_ROUTING_MAX_INSTALLED) break;
+        /* Never install on top of a route that already exists for this network,
+         * whoever owns it (connected, static, another daemon). */
+        if (kernel_route_present(kernel_routes, nkernel, todo[j].prefix, todo[j].prefixlen)) {
+            char p[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &todo[j].prefix, p, sizeof(p));
+            hadc_dbg("routing: route to %s/%u already exists, not installing OSPF route",
+                     p, todo[j].prefixlen);
+            continue;
+        }
         /* avoid replacing unrelated/direct routes: try create-only first */
         int rc = rtmsg_send(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK,
                             todo[j].prefix, todo[j].prefixlen, todo[j].nexthop);

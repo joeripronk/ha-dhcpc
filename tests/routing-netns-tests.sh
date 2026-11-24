@@ -24,6 +24,7 @@ VIP1_CIDR="${VIP1_CIDR:-192.168.101.1/24}"
 VIP2_CIDR="${VIP2_CIDR:-192.168.102.1/24}"
 VIP1_NET="${VIP1_NET:-192.168.101.0/24}"
 VIP2_NET="${VIP2_NET:-192.168.102.0/24}"
+STALE_GW="${STALE_GW:-10.0.0.254}"
 WAIT_SEC="${WAIT_SEC:-45}"
 PASS=0
 FAIL=0
@@ -76,7 +77,7 @@ cluster:
     $vip_if: [$vip_cidr]
 default_role: master
 dhcp:
-  retention: off
+  retention: "off"
   rediscover_in_retention: false
   request_options: [1, 3, 6, 15, 28]
 apply:
@@ -125,6 +126,12 @@ ip netns exec "$NS1" ip addr add "$FAB1_CIDR" dev "$V1"
 ip netns exec "$NS2" ip addr add "$FAB2_CIDR" dev "$V2"
 ip netns exec "$NS1" ip link set "$V1" up multicast on
 ip netns exec "$NS2" ip link set "$V2" up multicast on
+
+# A pre-existing route to a network must not be replaced by the OSPF-learned
+# one, even when OSPF advertises a different nexthop. Use a different metric so
+# the kernel would otherwise allow both routes to coexist (NLM_F_EXCL only
+# rejects an exact prefix/gateway/metric match).
+ip netns exec "$NS1" ip route add "$VIP2_NET" via "$STALE_GW" dev "$V1" onlink metric 100
 
 write_conf "$STATE_BASE/$NS1" node1 "$FAB1_IP" "$V1" "$DHCP1_IF" "$VIP1_IF" "$VIP1_CIDR"
 write_conf "$STATE_BASE/$NS2" node2 "$FAB2_IP" "$V2" "$DHCP2_IF" "$VIP2_IF" "$VIP2_CIDR"
@@ -194,6 +201,14 @@ if printf '%s' "$ROUTE1" | grep -Fq "192.168.102.0/24"; then
     pass "node1 installed route to node2 VIP subnet"
 else
     fail "node1 missing route to node2 VIP subnet ($VIP2_NET)"
+fi
+
+PREEXISTING="$(ip netns exec "$NS1" ip route show "$VIP2_NET" 2>&1 || true)"
+if [[ "$(printf '%s\n' "$PREEXISTING" | grep -c .)" -eq 1 ]] &&
+   printf '%s' "$PREEXISTING" | grep -Fq "$STALE_GW"; then
+    pass "pre-existing route to $VIP2_NET kept, OSPF route not installed on top"
+else
+    fail "pre-existing route to $VIP2_NET was replaced or OSPF route added (routes: $PREEXISTING)"
 fi
 if printf '%s' "$ROUTE2" | grep -Fq "192.168.101.0/24"; then
     pass "node2 installed route to node1 VIP subnet"

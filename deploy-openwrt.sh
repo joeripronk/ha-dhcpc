@@ -5,7 +5,7 @@
 #   apk-path         deploy this specific apk (implies --no-build)
 set -eu
 
-HOSTS="studeerkamer woonkamer meterkast"   # slaves first, master last
+HOSTS="studeerkamer meterkast"   # slaves first, master last
 DRY_RUN=0
 BUILD=1
 APK=
