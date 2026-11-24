@@ -470,6 +470,7 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
 
     memset(out, 0, sizeof(*out));
     long long v;
+    bool startup_wait_set = false;
 
     snprintf(out->base_path, HADC_PATH_MAX, "%s", base_path);
     snprintf(out->local_path, HADC_PATH_MAX, "%s", local_path ? local_path : "");
@@ -607,6 +608,13 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
         goto derr;
     }
     out->cluster.heartbeat_ms = (uint32_t)v;
+    startup_wait_set = json_object_get(c ? c : root, "startup_wait_ms") != NULL;
+    if (get_int(c ? c : root, "startup_wait_ms", &v, 0, false, "cluster")) goto derr;
+    if (v < 0 || v > 60000) {
+        snprintf(err, errlen, "config: cluster.startup_wait_ms out of range 0..60000");
+        goto derr;
+    }
+    out->cluster.startup_wait_ms = (uint32_t)v;
     if (get_int(c ? c : root, "election_deadline_ms", &v, 6000, false, "cluster")) goto derr;
     if (v < 0 || v > 4294967295LL) {
         snprintf(err, errlen, "config: cluster.election_deadline_ms out of range 0..4294967295");
@@ -935,6 +943,17 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
             out->apply.dhcp_disable_ipv6_set = true;
         }
         if (get_bool(a, "disable_rp_filter", &out->apply.disable_rp_filter, true)) goto derr;
+    }
+    /* An unset startup wait inherits the takeover ack budget, so a deployment
+     * that tunes handoff_hold_ms also tunes how long a restarted node listens
+     * before it decides whether another master is already live. */
+    if (!startup_wait_set) {
+        /* The takeover ack budget has a 1000 ms effective floor (see the
+         * promotion code), so inherit that effective value: a small or zero
+         * hold must not silently remove the startup heartbeat window. An
+         * explicit startup_wait_ms may still opt out with 0. */
+        out->cluster.startup_wait_ms = out->apply.handoff_hold_ms < 1000
+            ? 1000 : out->apply.handoff_hold_ms;
     }
 
     if (get_str(root, "ctl_socket", out->ctl_socket, HADC_PATH_MAX, false, "config")) goto derr;

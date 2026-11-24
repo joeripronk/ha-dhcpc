@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -2069,7 +2070,7 @@ int cluster_startup_claim(hadc_ctx_t *ctx, char *out, size_t outsz)
     return 1;
 }
 
-int hadc_cluster_timesync(hadc_ctx_t *ctx)
+static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
 {
     struct {
         char id[HADC_NODE_ID_MAX];
@@ -2085,12 +2086,6 @@ int hadc_cluster_timesync(hadc_ctx_t *ctx)
             others++;
     if (ctx->udp_fd < 0 || others == 0)
         return 0;
-
-    uint64_t window = 3 * ctx->conf.cluster.heartbeat_ms;
-    if (window < 1000)
-        window = 1000;
-    if (window > 10000)
-        window = 10000;
 
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         const hadc_member_t *m = &ctx->conf.members[i];
@@ -2108,7 +2103,12 @@ int hadc_cluster_timesync(hadc_ctx_t *ctx)
     uint64_t deadline = (uint64_t)hadc_now_ms() + window;
     while ((uint64_t)hadc_now_ms() < deadline) {
         struct pollfd pfd = { .fd = ctx->udp_fd, .events = POLLIN };
-        int pr = poll(&pfd, 1, (int)(deadline - (uint64_t)hadc_now_ms()));
+        /* Unsigned underflow would cast to -1 (poll: wait forever) if the
+         * clock crosses the deadline between the loop guard and this call. */
+        uint64_t now = (uint64_t)hadc_now_ms();
+        uint64_t remaining = now < deadline ? deadline - now : 0;
+        int timeout_ms = remaining > INT_MAX ? INT_MAX : (int)remaining;
+        int pr = poll(&pfd, 1, timeout_ms);
         if (pr <= 0)
             break;
         char buf[65536];
@@ -2222,5 +2222,45 @@ int hadc_cluster_timesync(hadc_ctx_t *ctx)
     }
     hadc_info("timesync: CLOCK_REALTIME stepped by %+lld ms (voted by %s)", (long long)offset,
               from_id);
+    return 0;
+}
+
+int hadc_cluster_timesync(hadc_ctx_t *ctx)
+{
+    uint64_t window = 3 * ctx->conf.cluster.heartbeat_ms;
+    if (window < 1000)
+        window = 1000;
+    if (window > 10000)
+        window = 10000;
+    return timesync_run(ctx, window);
+}
+
+int hadc_cluster_startup_wait(hadc_ctx_t *ctx)
+{
+    /* A normal start deliberately uses the configured wait instead of the
+     * heartbeat-derived timesync window: this is the window in which the node
+     * listens for an already-live master before it may promote itself. */
+    hadc_info("startup: listening %ums for peer heartbeats before choosing a role",
+              ctx->conf.cluster.startup_wait_ms);
+    return timesync_run(ctx, ctx->conf.cluster.startup_wait_ms);
+}
+
+int hadc_cluster_startup_decide(hadc_ctx_t *ctx, bool should_be_master)
+{
+    char claim[HADC_NODE_ID_MAX];
+
+    if (cluster_startup_claim(ctx, claim, sizeof(claim))) {
+        HB_LOCK(ctx); /* hb thread snapshots it for the wire under lock */
+        snprintf(ctx->conf.designated_master, sizeof(ctx->conf.designated_master), "%s", claim);
+        HB_UNLOCK(ctx);
+        hadc_info("startup: live master %s seen during the heartbeat window; staying slave",
+                  claim);
+        return -1;
+    }
+    if (should_be_master) {
+        hadc_info("startup: no live master seen during the heartbeat window; promoting self");
+        return 1;
+    }
+    hadc_info("startup: no live master seen during the heartbeat window; staying slave");
     return 0;
 }

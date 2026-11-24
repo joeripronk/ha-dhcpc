@@ -1314,6 +1314,24 @@ int main(int argc, char **argv)
         }
     }
 
+    /* A graceful restart must resume the persisted role and dataplane unchanged.
+     * A normal start instead comes up as slave and listens for peer heartbeats
+     * before deciding whether an already-live master is present. No heartbeat
+     * thread or lock yet: read the restored deadline directly (same lazy expiry
+     * rule as hadc_cluster_graceful_active). */
+    bool graceful_start = ctx->graceful_restart_until_ms &&
+        (uint64_t)hadc_realtime_ms() < ctx->graceful_restart_until_ms;
+    if (!graceful_start)
+        ctx->graceful_restart_until_ms = 0;
+    bool should_be_master = ctx->role == HADC_ROLE_MASTER ||
+        (!ctx->conf.designated_master[0] && ctx->conf.default_role_master) ||
+        !strcmp(ctx->conf.designated_master, ctx->conf.self);
+    if (!graceful_start && ctx->role != HADC_ROLE_SLAVE) {
+        hadc_info("startup: normal start; entering slave role to listen for peer "
+                  "heartbeats (wait %ums)", ctx->conf.cluster.startup_wait_ms);
+        ctx->role = HADC_ROLE_SLAVE;
+    }
+
     char macstr[32];
     snprintf(macstr, sizeof(macstr), "%02x:%02x:%02x:%02x:%02x:%02x", ctx->conf.master_mac[0],
              ctx->conf.master_mac[1], ctx->conf.master_mac[2], ctx->conf.master_mac[3],
@@ -1356,7 +1374,13 @@ int main(int argc, char **argv)
     hadc_cluster_set_role_hook(cb_role_change, ctx);
     if (hadc_cluster_init(ctx) != 0)
         return 1;
-    hadc_cluster_timesync(ctx); /* sync CLOCK_REALTIME with the cluster first */
+    if (graceful_start)
+        hadc_cluster_timesync(ctx); /* sync CLOCK_REALTIME with the cluster first */
+    else
+        hadc_cluster_startup_wait(ctx); /* slave: listen for a live master first */
+    bool startup_promote = false;
+    if (!graceful_start)
+        startup_promote = hadc_cluster_startup_decide(ctx, should_be_master) > 0;
     hadc_cluster_startup_gate(ctx); /* never a second master: a live, higher-ranked
                                      * master seen during the window is followed */
     if (hadc_executor_init(ctx) != 0)
@@ -1388,16 +1412,23 @@ int main(int argc, char **argv)
             hadc_executor_apply(ctx, &desired, HADC_REASON_REBOOT);
         ctx->acked_version = ctx->lease.version;
     }
-    if (ctx->role == HADC_ROLE_MASTER) {
-        hadc_executor_announce_cluster(ctx);
-        hadc_gwping_start(ctx);
-    }
-    hadc_conntrack_notify_role(ctx, HADC_ROLE_UNKNOWN, ctx->role);
-
     static const hadc_dhcp_callbacks_t cb = { cb_lease_update, cb_retention,
                                               cb_carrier_return };
     if (hadc_dhcpcore_init(ctx, &cb, ctx) != 0)
         return 1;
+
+    if (startup_promote) {
+        /* The dataplane and DHCP adapter are up now: defer the startup
+         * promotion until here so the normal role hook runs the full
+         * VIP/DHCP/announce sequence (it starts the core itself). */
+        hadc_cluster_promote(ctx, ctx->conf.self);
+    } else {
+        if (ctx->role == HADC_ROLE_MASTER) {
+            hadc_executor_announce_cluster(ctx);
+            hadc_gwping_start(ctx);
+        }
+        hadc_conntrack_notify_role(ctx, HADC_ROLE_UNKNOWN, ctx->role);
+    }
     hadc_dhcpcore_start(ctx); /* master-only; no-op on slaves */
 
     ctx->maintfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);

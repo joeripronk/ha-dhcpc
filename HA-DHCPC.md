@@ -285,6 +285,11 @@ interface: eth0              # DHCP/data interface (MAC comes from master_mac)
 cluster:
   port: 4227
   heartbeat_ms: 2000
+  startup_wait_ms: 5000       # normal (non-graceful) start: listen for peer
+                              # heartbeats this long as a slave before deciding
+                              # whether to promote; defaults to the takeover ack
+                              # budget (apply.handoff_hold_ms, min 1000ms),
+                              # 0 = no wait (explicit only)
   election_deadline_ms: 6000  # dead-master timeout before failover
   quorum: majority             # majority | none (two-node clusters need none)
   preempt: true                # converge on the best live master (off = elect
@@ -403,9 +408,16 @@ roles, `notify.sh` still maps master → `ha-dhcpc ctl promote` and backup/fault
   not rewind timers.
 - Master restart: rejoin via persistence + full-state exchange; the persisted
   `master_id` restores the agreed master, so a restarting master either resumes
-  its role or follows the current master. A startup gate makes "never a second
-  master" literal: if a live, higher-ranked master asserted itself during the
-  startup timesync window, the node follows it instead of resuming the role. A
+  its role or follows the current master. On a **normal** start (no active
+  graceful-restart window) the node always comes up as a **slave** and listens
+  for peer heartbeats for `cluster.startup_wait_ms` (default: the takeover ack
+  budget, `apply.handoff_hold_ms`). If a live master asserted itself in that
+  window the node follows it; if none did and the node is the configured or
+  persisted master it promotes after the dataplane is initialized. A startup
+  gate makes "never a second master" literal: if a live, higher-ranked master
+  asserted itself during the startup timesync window, the node follows it
+  instead of resuming the role. A graceful restart instead resumes the persisted
+  role without this wait, so the cluster master identity stays stable. A
   restart **reuses the persisted state**: the daemon
   hands the engine the lease (address, server-id, timers as remaining time), the
   core enables the IP and enters BOUND quietly, and only acts when a timer is

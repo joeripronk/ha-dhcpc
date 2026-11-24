@@ -51,6 +51,10 @@ typedef struct {
     struct {
         uint16_t port;                 /* UDP cluster transport, shared link */
         uint32_t heartbeat_ms;
+        /* Normal (non-graceful) startup: come up as slave and listen for peer
+         * heartbeats this long before deciding whether to promote. Defaults to
+         * the takeover ack budget (apply.handoff_hold_ms). 0 = no wait. */
+        uint32_t startup_wait_ms;
         uint32_t election_deadline_ms; /* dead-master detection before failover */
         uint32_t self_demote_gap_ms;   /* master self-monitor: step down when a heartbeat
                                         * tick is late by more than heartbeat_ms + this gap

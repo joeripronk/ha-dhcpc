@@ -856,6 +856,68 @@ int main(void)
             ok("ospf.announce_death garbage refused");
     }
 
+    /* cluster.startup_wait_ms: defaults to the takeover ack budget
+     * (apply.handoff_hold_ms); a tuned budget is inherited, an explicit value
+     * wins, and out-of-range values are refused. */
+    {
+        char waitbuf[2048];
+        write_file(base, BASE_NOMAC);
+        unlink(local);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("startup_wait_ms default load");
+        else if (conf.cluster.startup_wait_ms != 5000 || conf.apply.handoff_hold_ms != 5000)
+            fail("startup_wait_ms should default to the takeover ack budget");
+        else
+            ok("startup_wait_ms defaults to the takeover ack budget");
+
+        snprintf(waitbuf, sizeof(waitbuf), "%sapply:\n  handoff_hold_ms: 7500\n", BASE_NOMAC);
+        write_file(base, waitbuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("startup_wait_ms inherited load");
+        else if (conf.cluster.startup_wait_ms != 7500)
+            fail("startup_wait_ms should inherit a tuned handoff_hold_ms");
+        else
+            ok("startup_wait_ms inherits a tuned handoff_hold_ms");
+
+        snprintf(waitbuf, sizeof(waitbuf), "%sapply:\n  handoff_hold_ms: 0\n", BASE_NOMAC);
+        write_file(base, waitbuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("startup_wait_ms floor load");
+        else if (conf.cluster.startup_wait_ms != 1000)
+            fail("startup_wait_ms should keep the takeover timeout's 1000ms floor");
+        else
+            ok("startup_wait_ms keeps the takeover timeout floor");
+
+        const char *wait_prefix = "self: node-a\n"
+            "designated_master: node-a\n"
+            "master_mac: \"aa:bb:cc:dd:ee:ff\"\n"
+            "members:\n"
+            "  - { id: node-a, sync_address: 10.10.0.1, priority: 100 }\n"
+            "  - { id: node-b, sync_address: 10.10.0.2, priority: 90 }\n"
+            "interface: eth0\n"
+            "default_role: slave\n";
+        snprintf(waitbuf, sizeof(waitbuf),
+                 "%scluster:\n  port: 4227\n  heartbeat_ms: 2000\n  startup_wait_ms: 1234\n"
+                 "apply:\n  handoff_hold_ms: 7500\n",
+                 wait_prefix);
+        write_file(base, waitbuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("startup_wait_ms explicit load");
+        else if (conf.cluster.startup_wait_ms != 1234)
+            fail("startup_wait_ms explicit value lost");
+        else
+            ok("startup_wait_ms explicit value parsed");
+
+        snprintf(waitbuf, sizeof(waitbuf),
+                 "%scluster:\n  port: 4227\n  heartbeat_ms: 2000\n  startup_wait_ms: 99999\n",
+                 wait_prefix);
+        write_file(base, waitbuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) == 0)
+            fail("out-of-range startup_wait_ms should be refused");
+        else
+            ok("out-of-range startup_wait_ms refused");
+    }
+
     unlink(base);
     unlink(local);
     rmdir(dir);

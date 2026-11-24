@@ -98,6 +98,20 @@ int hadc_cluster_init(hadc_ctx_t *ctx);
  * threshold, or nothing to sync with). */
 int hadc_cluster_timesync(hadc_ctx_t *ctx);
 
+/* Normal (non-graceful) startup: same clock sync, but the listen window is
+ * cluster.startup_wait_ms (defaults to the takeover ack budget). The node has
+ * already been put into SLAVE role by the caller, so its heartbeats do not
+ * assert master while it is listening. Live master claims seen in the window
+ * are recorded for hadc_cluster_startup_decide(). */
+int hadc_cluster_startup_wait(hadc_ctx_t *ctx);
+
+/* Decide the startup role after the heartbeat window (normal starts only).
+ * Returns 1 when the caller should promote this node (no live master claim was
+ * seen and this node is the configured/persisted master), -1 when a live master
+ * was adopted (stay slave), 0 to stay slave unchanged. The caller performs the
+ * promotion only after the dataplane has been initialized. */
+int hadc_cluster_startup_decide(hadc_ctx_t *ctx, bool should_be_master);
+
 /* Startup gate (call right after the timesync window): never a second master.
  * If a live peer that outranks us by (priority, id) asserted itself as master
  * during the window, follow it instead of resuming the persisted master role.

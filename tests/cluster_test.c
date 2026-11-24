@@ -161,6 +161,18 @@ int main(void)
     if (stub_ospf_flush_count != 0)
         return fail("flush fired during graceful restart");
 
+    /* Normal startup decision: with no live master claim in the window, the
+     * helper only requests promotion for a node that should be master; it never
+     * changes the role itself (the caller does that after the dataplane is up). */
+    setup(&ctx);
+    ctx.role = HADC_ROLE_SLAVE;
+    if (hadc_cluster_startup_decide(&ctx, false) != 0)
+        return fail("startup slave requested promotion");
+    if (hadc_cluster_startup_decide(&ctx, true) != 1)
+        return fail("startup master did not request promotion");
+    if (ctx.role != HADC_ROLE_SLAVE)
+        return fail("startup decide changed the role itself");
+
     printf("cluster_test: OK\n");
     return 0;
 }
