@@ -2640,7 +2640,7 @@ static void apply_slave_nft_block(const char *ifname, bool block, const char *re
     char cmd[512];
     int rc;
 
-    if (!ifname[0])
+    if (!ifname[0] || !nft_iface_ok(ifname))
         return;
     nft_chain_name(ifname, chain, sizeof(chain));
 

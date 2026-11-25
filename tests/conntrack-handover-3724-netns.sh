@@ -164,8 +164,10 @@ promote_with_ct(){
   log "handover: export ct from RA, insert into RB, switch WAN route+client to RB"
   ip netns exec "$NS_RA" conntrack -L -p tcp --dport 3724 -o save 2>/dev/null | tee "$OUT/ct-save.txt" > /dev/null || true
   if [ -s "$OUT/ct-save.txt" ]; then
-    ip netns exec "$NS_RB" conntrack -R < "$OUT/ct-save.txt" 2>/dev/null || \
+    ip netns exec "$NS_RB" conntrack -R < "$OUT/ct-save.txt" 2>/dev/null || (
+      set -f
       while read -r line; do [ -n "$line" ] && ip netns exec "$NS_RB" conntrack -I $line 2>/dev/null || true; done < "$OUT/ct-save.txt"
+    )
   fi
   ip netns exec "$NS_RB" conntrack -L -o extended 2>/dev/null | grep 3724 | tee "$OUT/ct-rb-post.txt" || true
   ip -n "$NS_W" neigh replace 143.177.173.8 lladdr 02:00:00:00:00:bb nud permanent dev veth-w-b 2>/dev/null || true

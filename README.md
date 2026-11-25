@@ -45,6 +45,7 @@ Actively developed and used in deployment-specific setups. Core HA DHCP function
 - `production/` — deployment-specific configs/units (host router, OpenWrt examples)
 - `HA-DHCPC.md` — primary design document
 - `SEAMLESS_TAKEOVER.md`, `SEAMLESS_FIREWALL_HOWTO.md` — seamless handoff behavior and firewall cooperation
+- `sonar/` — SonarQube scan wrapper and external issue converters
 
 ## Build
 
@@ -61,6 +62,28 @@ Cross-build example (OpenWrt SDK/rootfs):
 make CROSS_COMPILE=/path/to/toolchain/bin/<target>- \
      SYSROOT=/path/to/target-rootfs
 ```
+
+## SonarQube analysis
+
+The project is configured in `sonar-project.properties` as `ha-dhcpc` on `https://sonar.joeri.nu`. Requires `sonar-scanner`, `cppcheck`, `shellcheck`, `bear`, `clang-tidy`, `flawfinder`, and `python3`. The scanner CLI lives in `~/.local/opt/sonar-scanner-*` (override with `SONAR_SCANNER`); the token is read from `SONAR_TOKEN` or `~/.config/sonar/ha-dhcpc.token` (mode 600, never committed).
+
+```sh
+./sonar/scan.sh              # extra -Dsonar.* arguments are forwarded
+```
+
+The wrapper regenerates `compile_commands.json` with `bear -- make -B` (set `SONAR_SKIP_BEAR=1` to reuse), then runs cppcheck (plus its Y2038 addon), GCC `-fanalyzer`, clang-tidy, flawfinder (high-risk findings only), and shellcheck. Reports are converted to SonarQube generic issues in `sonar/reports/` (gitignored), one external engine per tool. clang-tidy checks are curated in `.clang-tidy`; MISRA is deliberately excluded because it produces thousands of low-value findings.
+
+`sonar.joeri.nu` runs SonarQube Community Build, which has no CFamily analyzer: native C rules, complexity and coverage are therefore unavailable and all C findings come from external tools. Upgrading the server to Developer Edition would enable native C/C++ analysis via `sonar.cfamily.compile-commands=compile_commands.json`.
+
+## Skylos (local only)
+
+Skylos runs entirely locally with no upload, SCA network lookups or LLM. It is installed in `~/.local/opt/skylos-venv` (override with `SKYLOS`). `skylos.toml` excludes capture/report directories and ignores shell rules that were verified as false positives on this repo.
+
+```sh
+./sonar/skylos.sh
+```
+
+Reports are written to `sonar/reports/skylos.json` and `skylos.sarif`. Skylos has no C analyzer, so it only covers the shell scripts and the Python helper; findings are kept separate from SonarQube to avoid diluting the C/shell signal there. The SARIF file can be imported later with `-Dsonar.sarifReportPaths=sonar/reports/skylos.sarif` if desired.
 
 ## Configuration and usage
 

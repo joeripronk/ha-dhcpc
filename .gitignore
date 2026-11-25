@@ -8,3 +8,9 @@ build/
 /captures/
 /failover-captures/
 /reboot-captures/
+/.scannerwork/
+/.skylos/
+/compile_commands.json
+/sonar/reports/
+*.c.*.dump
+__pycache__/

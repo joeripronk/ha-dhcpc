@@ -294,7 +294,8 @@ static size_t hb_bitmap_len(const hadc_ctx_t *ctx)
 static uint64_t hb_seen_bits(const hadc_ctx_t *ctx)
 {
     int self_idx = member_index(ctx, ctx->conf.self);
-    uint64_t bits = self_idx >= 0 ? (1ULL << (uint64_t)self_idx) : 0;
+    uint64_t bits = (self_idx >= 0 && self_idx < HADC_MEMBERS_MAX)
+                        ? (1ULL << (uint64_t)self_idx) : 0;
     for (size_t i = 0; i < ctx->conf.n_members; i++)
         if (ctx->peers[i].alive)
             bits |= 1ULL << (uint64_t)i;

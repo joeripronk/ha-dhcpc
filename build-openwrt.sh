@@ -40,6 +40,6 @@ find "$SDK/bin/packages" \( -name 'ha-dhcpc*.apk' -o -name 'ha-dhcpc*.ipk' \) -d
 rm -rf "$SDK"/build_dir/target-*/ha-dhcpc-* \
        "$SDK"/staging_dir/target-*/stamp/.ha-dhcpc_installed
 
-( cd "$SDK" && umask 022 && make -j"$(nproc)" package/ha-dhcpc/compile V=${V:-s} )
+( cd "$SDK" && umask 022 && make -j"$(nproc)" package/ha-dhcpc/compile V="${V:-s}" )
 
 find "$SDK/bin/packages" -name 'ha-dhcpc*.apk' -o -name 'ha-dhcpc*.ipk' | sort | tail -1

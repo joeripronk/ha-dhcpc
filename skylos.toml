@@ -1,0 +1,10 @@
+exclude = ["captures", "failover-captures", "reboot-captures", "sonar/reports", ".skylos"]
+
+ignore = [
+  "SKY-D212",
+  "SKY-D215",
+  "SKY-R101",
+  "SKY-R102",
+  "SKY-R103",
+  "SKY-R104",
+]

@@ -1,0 +1,2 @@
+Checks: 'clang-analyzer-*,bugprone-*,performance-*,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.performance.Padding,-bugprone-assignment-in-if-condition,-bugprone-easily-swappable-parameters,-bugprone-implicit-widening-of-multiplication-result,-bugprone-suspicious-string-compare,-bugprone-casting-through-void,-bugprone-suspicious-memory-comparison,-bugprone-narrowing-conversions,-bugprone-branch-clone,-bugprone-unsafe-functions'
+WarningsAsErrors: ''
