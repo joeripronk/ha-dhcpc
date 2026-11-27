@@ -409,7 +409,7 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
             if (blen)
                 memcpy(full + sizeof(ls->hdr), ls->body, blen);
             lsa_checksum(full, sizeof(ls->hdr) + blen);
-            ls->hdr.checksum = (uint16_t)((full[16] << 8) | full[17]);
+            ls->hdr.checksum = htons((uint16_t)((full[16] << 8) | full[17]));
             ls->originated = time(NULL) - (time_t)json_integer_value(ja);
             ls->self = true;
             ls->valid = true;
@@ -1617,11 +1617,11 @@ static void handle_dbdesc(const uint8_t *pkt, size_t len, struct in_addr src, os
         n->dd_needs_headers = true;
         send_lsreq_missing(n, pkt, len);
         nbr_send_dbdesc(n, 0, seq, true);
-        if (!nbr_has_lsreq(n)) {
+        if (!(flags & OSPF_DD_FLAG_M) && !nbr_has_lsreq(n)) {
             nbr_set_state(n, NSTATE_FULL);
             n->lsa_sync_sent = true;
         } else {
-            nbr_set_state(n, NSTATE_LOADING);
+            nbr_set_state(n, nbr_has_lsreq(n) ? NSTATE_LOADING : NSTATE_EXCHANGE);
         }
         return;
     }
@@ -1823,6 +1823,11 @@ static uint32_t orig_hash(bool want_pub, struct in_addr pub, bool want_def, hadc
     FNV(want_pub);
     FNV(pub.s_addr);
     FNV(want_def);
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (n->in_use && n->state >= NSTATE_2WAY)
+            FNV(n->router_id);
+    }
     if (c && c->conf.routing.advertise.vip_subnets && (c->role == HADC_ROLE_MASTER || c->role == HADC_ROLE_PROMOTING)) {
         for (size_t i = 0; i < c->conf.cluster.n_ifaces; i++) {
             const hadc_cluster_if_t *ci = &c->conf.cluster.ifaces[i];
@@ -1940,6 +1945,27 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
         }
     }
 
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS && nlinks < 64; i++) {
+        ospf_neighbor_t *nb = &g_ospf.nbrs[i];
+        if (!nb->in_use || nb->state < NSTATE_2WAY)
+            continue;
+        uint32_t local = 0;
+        for (size_t j = 0; j < g_ospf.n_ifaces; j++) {
+            if (g_ospf.ifaces[j].ifindex == nb->ifindex) {
+                local = g_ospf.ifaces[j].addr.s_addr;
+                break;
+            }
+        }
+        if (!local)
+            continue;
+        links[nlinks].id = htonl(nb->router_id);
+        links[nlinks].data = local;
+        links[nlinks].type = 1;
+        links[nlinks].tos = 0;
+        links[nlinks].metric = htons(1);
+        nlinks++;
+    }
+
     /* Router LSA (always originate to identify self) */
     {
         size_t body_len = 4 + nlinks * sizeof(rlink_t);
@@ -1962,7 +1988,7 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
             if (nlinks)
                 memcpy(b + 4, links, nlinks * sizeof(rlink_t));
             lsa_checksum(buf, total);
-            lh->checksum = (uint16_t)((buf[16] << 8) | buf[17]);
+            lh->checksum = htons((uint16_t)((buf[16] << 8) | buf[17]));
             uint8_t *copy = malloc(body_len);
             if (!copy) {
                 hadc_warn("ospf: out of memory originating router LSA");
@@ -2003,7 +2029,7 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
             memcpy(b + 4, &metric, 4);
             /* forwarding address 0.0.0.0, tag 0 */
             lsa_checksum(buf, total);
-            lh->checksum = (uint16_t)((buf[16] << 8) | buf[17]);
+            lh->checksum = htons((uint16_t)((buf[16] << 8) | buf[17]));
             uint8_t *copy = malloc(body_len);
             if (!copy) {
                 hadc_warn("ospf: out of memory originating external LSA");
