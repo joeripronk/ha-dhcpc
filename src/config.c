@@ -859,7 +859,7 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
         out->apply.dhcp_disable_ipv6_set = false;
         out->apply.disable_rp_filter = true;
         out->signal.sigint_action = HADC_SHUTDOWN_HANDOFF;
-        out->signal.sigterm_action = HADC_SHUTDOWN_NOW;
+        out->signal.sigterm_action = HADC_SHUTDOWN_HANDOFF;
         if (a) {
         if (get_bool(a, "announce_gratuitous", &out->apply.announce_gratuitous, true)) goto derr;
         if (get_int(a, "announce_gratuitous_duration_ms", &v, (int)out->apply.announce_gratuitous_duration_ms, false, "apply")) goto derr;
@@ -968,6 +968,8 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
     out->routing.accept.default_route = false;
     snprintf(out->routing.backend, sizeof(out->routing.backend), "local");
     out->ospf.n_interfaces = 0;
+    out->ospf.hello_interval_s = 1;
+    out->ospf.dead_interval_s = 3;
     out->ospf.router_id[0] = '\0';
     out->ospf.auth.type = 0;
     out->ospf.auth.key[0] = '\0';
@@ -1110,6 +1112,36 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                 snprintf(err, errlen, "config: ospf.interfaces must be a list or string");
                 goto derr;
             }
+            json_t *hi = json_object_get(o, "hello_interval_s");
+            if (!hi || json_is_null(hi))
+                hi = json_object_get(o, "hello");
+            if (hi && !json_is_null(hi)) {
+                if (!json_is_integer(hi)) {
+                    snprintf(err, errlen, "config: ospf.hello_interval_s must be an integer");
+                    goto derr;
+                }
+                json_int_t v = json_integer_value(hi);
+                if (v < 1 || v > 3600) {
+                    snprintf(err, errlen, "config: ospf.hello_interval_s out of range");
+                    goto derr;
+                }
+                out->ospf.hello_interval_s = (int)v;
+            }
+            json_t *di = json_object_get(o, "dead_interval_s");
+            if (!di || json_is_null(di))
+                di = json_object_get(o, "dead");
+            if (di && !json_is_null(di)) {
+                if (!json_is_integer(di)) {
+                    snprintf(err, errlen, "config: ospf.dead_interval_s must be an integer");
+                    goto derr;
+                }
+                json_int_t v = json_integer_value(di);
+                if (v < 1 || v > 86400) {
+                    snprintf(err, errlen, "config: ospf.dead_interval_s out of range");
+                    goto derr;
+                }
+                out->ospf.dead_interval_s = (int)v;
+            }
             json_t *gp = json_object_get(o, "grace_period_s");
             if (gp && !json_is_null(gp)) {
                 if (!json_is_integer(gp)) {
@@ -1177,6 +1209,10 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                     goto derr;
                 }
             }
+        }
+        if (out->ospf.dead_interval_s <= out->ospf.hello_interval_s) {
+            snprintf(err, errlen, "config: ospf.dead_interval_s must exceed hello_interval_s");
+            goto derr;
         }
         if (out->routing.enabled && out->ospf.n_interfaces == 0) {
             snprintf(err, errlen, "config: ospf.interfaces required when routing.enabled is true");

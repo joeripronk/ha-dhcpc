@@ -115,6 +115,8 @@ routing:
 ospf:
   interfaces:
     - $VH
+  hello_interval_s: 1
+  dead_interval_s: 3
 ctl_socket: $STATE_BASE/hadc/ctl.sock
 lease_file: none
 loglevel: debug
@@ -141,8 +143,8 @@ protocol ospf v2 birdospf {
       type ptp;
       ptp netmask on;
       cost 1;
-      hello 10;
-      dead 40;
+      hello 1;
+      dead 3;
     };
   };
 }

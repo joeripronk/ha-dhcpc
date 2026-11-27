@@ -253,6 +253,10 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
         ctx->running = false;
         return;
     }
+    if (!force && !hadc_cluster_graceful_active(ctx)) {
+        hadc_info("signal %u received; enabling graceful restart before shutdown", si.ssi_signo);
+        hadc_cluster_set_graceful_restart(ctx, true);
+    }
     if (hadc_cluster_graceful_active(ctx)) {
         hadc_info("signal %u received; graceful restart active, shutting down without handoff/teardown", si.ssi_signo);
         ctx->shutting_down = true;

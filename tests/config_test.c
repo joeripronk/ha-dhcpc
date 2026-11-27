@@ -856,6 +856,51 @@ int main(void)
             ok("ospf.announce_death garbage refused");
     }
 
+    {
+        char abuf[1024];
+        write_file(base, BASE_NOMAC);
+        unlink(local);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("ospf timer defaults load");
+        else if (conf.ospf.hello_interval_s != 1 || conf.ospf.dead_interval_s != 3)
+            fail("ospf timers should default to 1s/3s");
+        else
+            ok("ospf timers default to 1s/3s");
+
+        snprintf(abuf, sizeof(abuf), "%sospf:\n  hello_interval_s: 5\n  dead_interval_s: 20\n", BASE_NOMAC);
+        write_file(base, abuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("ospf explicit timers load");
+        else if (conf.ospf.hello_interval_s != 5 || conf.ospf.dead_interval_s != 20)
+            fail("ospf explicit timers parsed wrong");
+        else
+            ok("ospf explicit timers parsed");
+
+        snprintf(abuf, sizeof(abuf), "%sospf:\n  hello: 2\n  dead: 6\n", BASE_NOMAC);
+        write_file(base, abuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("ospf timer aliases load");
+        else if (conf.ospf.hello_interval_s != 2 || conf.ospf.dead_interval_s != 6)
+            fail("ospf timer aliases parsed wrong");
+        else
+            ok("ospf timer aliases parsed");
+
+        const char *bad_timers[] = {
+            "ospf:\n  hello_interval_s: 0\n  dead_interval_s: 3\n",
+            "ospf:\n  hello_interval_s: 4\n  dead_interval_s: 2\n",
+            "ospf:\n  hello_interval_s: 3601\n  dead_interval_s: 3\n",
+            "ospf:\n  dead_interval_s: fast\n",
+        };
+        for (size_t i = 0; i < sizeof(bad_timers) / sizeof(bad_timers[0]); i++) {
+            snprintf(abuf, sizeof(abuf), "%s%s", BASE_NOMAC, bad_timers[i]);
+            write_file(base, abuf);
+            if (hadc_config_load(base, local, &conf, err, sizeof(err)) == 0)
+                fail("bad ospf timer config should be an error");
+            else
+                ok("bad ospf timer config rejected");
+        }
+    }
+
     /* cluster.startup_wait_ms: defaults to the takeover ack budget
      * (apply.handoff_hold_ms); a tuned budget is inherited, an explicit value
      * wins, and out-of-range values are refused. */

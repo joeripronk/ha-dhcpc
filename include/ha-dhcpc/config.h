@@ -151,6 +151,8 @@ typedef struct {
         char interfaces[HADC_CLUSTER_IF_MAX][HADC_IFNAME_MAX];
         size_t n_interfaces;
         char router_id[INET_ADDRSTRLEN]; /* 0/empty = self cluster/sync address */
+        int hello_interval_s;
+        int dead_interval_s;
         int grace_period_s; /* hold self LSAs (no rebuild/flush) this long after
                              * startup; 0 = today's behavior */
         int announce_death; /* flush self LSAs with MaxAge on shutdown so peers

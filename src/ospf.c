@@ -40,8 +40,6 @@
 #define OSPF_LSA_AS_EXTERNAL 5
 
 #define OSPF_AREA_BACKBONE 0
-#define OSPF_HELLO_INTERVAL 10
-#define OSPF_DEAD_INTERVAL 40
 #define OSPF_LSA_REFRESH 1800
 #define OSPF_LSA_MAXAGE 3600
 #define OSPF_INITIAL_SEQ 0x80000001u
@@ -156,6 +154,8 @@ typedef struct {
     bool enabled;
     int fd;
     uint32_t router_id; /* host order for logic, net order in packets */
+    uint16_t hello_interval;
+    uint32_t dead_interval;
     ospf_if_t ifaces[OSPF_MAX_IFACES];
     size_t n_ifaces;
     ospf_neighbor_t nbrs[OSPF_MAX_NEIGHBORS];
@@ -333,6 +333,8 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
     g_ospf.ctx = ctx;
     g_ospf.enabled = ctx->conf.routing.enabled;
     g_ospf.router_id = rid_to_u32(ctx->conf.ospf.router_id);
+    g_ospf.hello_interval = (uint16_t)ctx->conf.ospf.hello_interval_s;
+    g_ospf.dead_interval = (uint32_t)ctx->conf.ospf.dead_interval_s;
     g_ospf.lsa_seq = OSPF_INITIAL_SEQ;
     g_ospf.start_time = time(NULL);
     /* Startup restore: re-adopt persisted self LSAs exactly (sequence and age
@@ -1130,10 +1132,10 @@ static void build_hello(uint8_t *buf, size_t *outlen, ospf_if_t *iface)
     h->router_id = htonl(g_ospf.router_id);
     h->area_id = htonl(OSPF_AREA_BACKBONE);
     hello->network_mask = iface->mask.s_addr;
-    hello->hello_interval = htons(OSPF_HELLO_INTERVAL);
+    hello->hello_interval = htons(g_ospf.hello_interval);
     hello->options = 0x02; /* E-bit */
     hello->priority = 1;
-    hello->dead_interval = htonl(OSPF_DEAD_INTERVAL);
+    hello->dead_interval = htonl(g_ospf.dead_interval);
     hello->dr = 0;
     hello->bdr = 0;
 
@@ -1350,9 +1352,9 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
     if (iface) {
         if (hello->network_mask != iface->mask.s_addr)
             return;
-        if (ntohs(hello->hello_interval) != OSPF_HELLO_INTERVAL)
+        if (ntohs(hello->hello_interval) != g_ospf.hello_interval)
             return;
-        if (ntohl(hello->dead_interval) != OSPF_DEAD_INTERVAL)
+        if (ntohl(hello->dead_interval) != g_ospf.dead_interval)
             return;
     }
 
@@ -1378,7 +1380,7 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
     n->ifindex = iface ? iface->ifindex : n->ifindex;
     n->last_hello = time(NULL);
     uint32_t dead = ntohl(hello->dead_interval);
-    if (dead == 0) dead = OSPF_DEAD_INTERVAL;
+    if (dead == 0) dead = g_ospf.dead_interval;
     n->dead_at = n->last_hello + (time_t)dead;
 
     if (see_self) {
@@ -2119,6 +2121,8 @@ static void ospf_tick_locked(void)
     hadc_ctx_t *ctx = g_ospf.ctx;
     if (!g_ospf.enabled || g_ospf.fd < 0)
         return;
+    g_ospf.hello_interval = (uint16_t)ctx->conf.ospf.hello_interval_s;
+    g_ospf.dead_interval = (uint32_t)ctx->conf.ospf.dead_interval_s;
 
     time_t now = time(NULL);
     static time_t last_if_refresh;
@@ -2143,7 +2147,7 @@ static void ospf_tick_locked(void)
         n->adjacency_warned = true;
     }
 
-    if (now - g_ospf.last_hello_sent >= OSPF_HELLO_INTERVAL) {
+    if (now - g_ospf.last_hello_sent >= g_ospf.hello_interval) {
         for (size_t i = 0; i < g_ospf.n_ifaces; i++)
             send_hello_on(&g_ospf.ifaces[i]);
         g_ospf.last_hello_sent = now;
@@ -2811,12 +2815,12 @@ void hadc_ospf_collect_self_lsas(void *arr)
         char hx[2 * OSPF_MTU + 1];
         size_t n = g_ospf.lsdb[i].body_len;
         hadc_hex_encode(g_ospf.lsdb[i].body, n, hx, sizeof(hx));
-        json_array_append_new(a, json_pack("{s:i, s:i, s:i, s:i, s:s}", "type",
+        json_array_append_new(a, json_pack("{s:i, s:I, s:I, s:i, s:s}", "type",
                                            (json_int_t)g_ospf.lsdb[i].hdr.type, "id",
                                            (json_int_t)ntohl(g_ospf.lsdb[i].hdr.id), "seq",
                                            (json_int_t)ntohl(g_ospf.lsdb[i].hdr.seq), "age",
                                            (json_int_t)ntohs(g_ospf.lsdb[i].hdr.age),
-                                           "body_hex", json_string(hx)));
+                                           "body_hex", hx));
     }
     pthread_mutex_unlock(&g_ospf.lock);
 }
