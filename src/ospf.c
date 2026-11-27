@@ -174,6 +174,7 @@ typedef struct {
     pthread_t thread;
     bool thread_started;
     int pipe[2]; /* [0] read by the poll loop, [1] written by shutdown to wake it */
+    bool persist_dirty;
     volatile sig_atomic_t stop; /* set by shutdown to end the poll loop */
 } ospf_state_t;
 
@@ -2102,6 +2103,17 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
         if (g_ospf.nbrs[i].in_use && g_ospf.nbrs[i].state >= NSTATE_2WAY)
             flood_self_lsas_to_neighbor(&g_ospf.nbrs[i]);
     }
+    g_ospf.persist_dirty = true;
+}
+
+bool hadc_ospf_persist_dirty(hadc_ctx_t *ctx)
+{
+    (void)ctx;
+    OSPF_LOCK();
+    bool dirty = g_ospf.persist_dirty;
+    g_ospf.persist_dirty = false;
+    OSPF_UNLOCK();
+    return dirty;
 }
 
 void hadc_ospf_originate(hadc_ctx_t *ctx,

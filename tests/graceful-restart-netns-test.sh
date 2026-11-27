@@ -101,6 +101,8 @@ sleep 18
 S1=$(status "$NS1" "$STATE/n1"); S2=$(status "$NS2" "$STATE/n2")
 NBR1=$(printf %s "$S1" | grep -oP '"neighbors_2way":\d+' | head -1)
 [[ "$NBR1" == *:[1-9]* ]] && pass "adjacency before restart ($NBR1)" || fail "no adjacency before restart ($NBR1)"
+python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("ospf_self_lsas") else 1)' \
+    "$STATE/n1/state.json" && pass "self LSAs persisted at origination" || fail "self LSAs not persisted at origination"
 
 kill -TERM "${PIDS[0]}"
 for i in $(seq 1 12); do kill -0 "${PIDS[0]}" 2>/dev/null || break; sleep 1; done

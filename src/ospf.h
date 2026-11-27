@@ -13,6 +13,7 @@ int hadc_ospf_init(hadc_ctx_t *ctx);
 int hadc_ospf_spawn(hadc_ctx_t *ctx); /* start the OSPF thread after init */
 void hadc_ospf_lock(void);   /* guards g_ospf incl. conf the thread reads */
 void hadc_ospf_unlock(void);
+bool hadc_ospf_persist_dirty(hadc_ctx_t *ctx);
 void hadc_ospf_shutdown(hadc_ctx_t *ctx);
 void hadc_ospf_tick(hadc_ctx_t *ctx);
 /* Fast convergence: flush every LSA originated by rid_host (host order,

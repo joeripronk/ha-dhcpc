@@ -203,6 +203,8 @@ static void periodic_ready(hadc_ctx_t *ctx, int fd)
     /* Offload audit/gwping/routing maintenance to the serialized worker so the
      * main loop stays responsive to heartbeats. */
     hadc_maint_post_tick(ctx);
+    if (hadc_ospf_persist_dirty(ctx))
+        hadc_persist_save(ctx);
 }
 
 static void handoff_hold_complete(hadc_ctx_t *ctx, const char *reason)
