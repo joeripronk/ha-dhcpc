@@ -956,6 +956,49 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
             ? 1000 : out->apply.handoff_hold_ms;
     }
 
+    {
+        json_t *s = json_object_get(root, "signal");
+        if (s) {
+            json_t *v;
+            if (!json_is_object(s)) {
+                snprintf(err, errlen, "config: signal must be a mapping");
+                goto derr;
+            }
+            v = json_object_get(s, "sigterm_action");
+            if (v && !json_is_null(v)) {
+                if (!json_is_string(v)) {
+                    snprintf(err, errlen, "config: signal.sigterm_action must be a string");
+                    goto derr;
+                }
+                const char *a = json_string_value(v);
+                if (!strcmp(a, "now"))
+                    out->signal.sigterm_action = HADC_SHUTDOWN_NOW;
+                else if (!strcmp(a, "handoff"))
+                    out->signal.sigterm_action = HADC_SHUTDOWN_HANDOFF;
+                else {
+                    snprintf(err, errlen, "config: unknown signal.sigterm_action %s", a);
+                    goto derr;
+                }
+            }
+            v = json_object_get(s, "sigint_action");
+            if (v && !json_is_null(v)) {
+                if (!json_is_string(v)) {
+                    snprintf(err, errlen, "config: signal.sigint_action must be a string");
+                    goto derr;
+                }
+                const char *a = json_string_value(v);
+                if (!strcmp(a, "now"))
+                    out->signal.sigint_action = HADC_SHUTDOWN_NOW;
+                else if (!strcmp(a, "handoff"))
+                    out->signal.sigint_action = HADC_SHUTDOWN_HANDOFF;
+                else {
+                    snprintf(err, errlen, "config: unknown signal.sigint_action %s", a);
+                    goto derr;
+                }
+            }
+        }
+    }
+
     if (get_str(root, "ctl_socket", out->ctl_socket, HADC_PATH_MAX, false, "config")) goto derr;
     if (!out->ctl_socket[0])
         snprintf(out->ctl_socket, HADC_PATH_MAX, "/run/ha-dhcpc.ctl");

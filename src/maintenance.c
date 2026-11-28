@@ -40,6 +40,7 @@ static pthread_t g_thread;
 static bool g_started;
 static bool g_stop;
 static bool g_tick_pending;
+static bool g_tick_again;
 static hadc_ctx_t *g_ctx;
 
 void hadc_maint_lock(void)
@@ -180,7 +181,7 @@ static void tick_task(void *arg)
     hadc_ctx_t *ctx = arg;
 
     pthread_mutex_lock(&g_qlock);
-    g_tick_pending = false;
+    g_tick_again = false;
     pthread_mutex_unlock(&g_qlock);
 
     hadc_executor_audit_tick(ctx);
@@ -188,6 +189,14 @@ static void tick_task(void *arg)
     hadc_cluster_gateway_mac_refresh(ctx);
     hadc_cluster_graceful_keepalive(ctx);
     hadc_routing_reconcile(ctx, "periodic");
+
+    pthread_mutex_lock(&g_qlock);
+    bool again = g_tick_again;
+    g_tick_again = false;
+    g_tick_pending = false;
+    pthread_mutex_unlock(&g_qlock);
+    if (again)
+        (void)hadc_maint_post_tick(ctx);
 }
 
 int hadc_maint_post_tick(hadc_ctx_t *ctx)
@@ -195,14 +204,20 @@ int hadc_maint_post_tick(hadc_ctx_t *ctx)
     (void)ctx; /* use stored g_ctx for consistency */
     pthread_mutex_lock(&g_qlock);
     bool pending = g_tick_pending || g_stop || !g_started;
-    if (!pending)
+    if (pending) {
+        if (g_tick_pending)
+            g_tick_again = true;
+    } else {
         g_tick_pending = true;
+        g_tick_again = false;
+    }
     pthread_mutex_unlock(&g_qlock);
     if (pending)
         return 0;
     if (hadc_maint_post_fn(tick_task, g_ctx) != 0) {
         pthread_mutex_lock(&g_qlock);
         g_tick_pending = false;
+        g_tick_again = false;
         pthread_mutex_unlock(&g_qlock);
         return -1;
     }

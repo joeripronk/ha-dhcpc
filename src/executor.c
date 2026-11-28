@@ -149,6 +149,59 @@ static bool cluster_if_disable_ipv6(const hadc_ctx_t *ctx, const char *ifname)
     return ctx->conf.apply.disable_ipv6;
 }
 
+#define HADC_RP_FILTER_MAX (3 + 2 * HADC_CLUSTER_IF_MAX)
+
+static void set_rp_filter_value(const char *scope, const char *value);
+
+static struct {
+    char scope[HADC_IFNAME_MAX];
+    char value[8];
+} g_rp_saved[HADC_RP_FILTER_MAX];
+static size_t g_rp_saved_n;
+
+static bool read_rp_filter_value(const char *scope, char *out, size_t outlen)
+{
+    char path[128];
+    FILE *f;
+    if (!scope || !scope[0] || strpbrk(scope, "./"))
+        return false;
+    snprintf(path, sizeof(path), "/proc/sys/net/ipv4/conf/%s/rp_filter", scope);
+    f = fopen(path, "r");
+    if (!f)
+        return false;
+    if (!fgets(out, (int)outlen, f)) {
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    out[strcspn(out, "\r\n")] = '\0';
+    return out[0] != '\0';
+}
+
+static void save_rp_filter(const char *scope)
+{
+    if (!scope || !scope[0])
+        return;
+    for (size_t i = 0; i < g_rp_saved_n; i++)
+        if (!strcmp(g_rp_saved[i].scope, scope))
+            return;
+    if (g_rp_saved_n >= HADC_RP_FILTER_MAX)
+        return;
+    char value[8];
+    if (!read_rp_filter_value(scope, value, sizeof(value)))
+        return;
+    snprintf(g_rp_saved[g_rp_saved_n].scope, sizeof(g_rp_saved[0].scope), "%s", scope);
+    snprintf(g_rp_saved[g_rp_saved_n].value, sizeof(g_rp_saved[0].value), "%s", value);
+    g_rp_saved_n++;
+}
+
+static void restore_rp_filter(void)
+{
+    for (size_t i = 0; i < g_rp_saved_n; i++)
+        set_rp_filter_value(g_rp_saved[i].scope, g_rp_saved[i].value);
+    g_rp_saved_n = 0;
+}
+
 static void set_rp_filter_value(const char *scope, const char *value)
 {
     char path[128];
@@ -179,11 +232,23 @@ static void apply_disable_ipv6(hadc_ctx_t *ctx)
 
 static void apply_rp_filter(hadc_ctx_t *ctx)
 {
-    if (!ctx->conf.apply.disable_rp_filter)
+    if (!ctx->conf.apply.disable_rp_filter) {
+        restore_rp_filter();
         return;
-    /* Disable reverse-path filtering on managed paths to allow asymmetric
-     * forwarding during seamless takeover (stray WAN ingress forwarded over
-     * the fabric to the new master). */
+    }
+    save_rp_filter("all");
+    save_rp_filter("default");
+    if (ctx->conf.interface[0])
+        save_rp_filter(ctx->conf.interface);
+    for (size_t i = 0; i < ctx->conf.cluster.n_ifaces; i++) {
+        const hadc_cluster_if_t *ci = &ctx->conf.cluster.ifaces[i];
+        if (ci->interface[0])
+            save_rp_filter(ci->interface);
+    }
+    for (size_t i = 0; i < ctx->conf.ospf.n_interfaces; i++) {
+        if (ctx->conf.ospf.interfaces[i][0])
+            save_rp_filter(ctx->conf.ospf.interfaces[i]);
+    }
     set_rp_filter_value("all", "0");
     set_rp_filter_value("default", "0");
     if (ctx->conf.interface[0])
@@ -1969,6 +2034,7 @@ json_t *hadc_executor_status(void)
 int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired, const char *reason)
 {
     hadc_maint_lock();
+    apply_rp_filter(ctx);
     if (g_applied_valid && !memcmp(g_applied.config_hash, desired->config_hash,
         sizeof(g_applied.config_hash))) {
         /* The memo says applied — but it is a fast path, not the truth: an
@@ -2460,7 +2526,6 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
 out:
     if (!fatal) {
         apply_disable_ipv6(ctx);
-        apply_rp_filter(ctx);
     }
     /* Post-change drift check: only meaningful if an apply was attempted. An
      * early fatal exit (cache dump / interface missing) made no change, so

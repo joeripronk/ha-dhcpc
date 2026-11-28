@@ -479,9 +479,10 @@ static void *hb_thread_main(void *arg)
 
         /* sleep first, on the current cadence (re-read every tick) */
         HB_LOCK(ctx);
-        struct timespec nap = { .tv_sec = ctx->conf.cluster.heartbeat_ms / 1000,
-                                .tv_nsec = (long)(ctx->conf.cluster.heartbeat_ms % 1000) * 1000000 };
+        uint32_t nap_ms = ctx->conf.cluster.heartbeat_ms ? ctx->conf.cluster.heartbeat_ms : 1000;
         HB_UNLOCK(ctx);
+        struct timespec nap = { .tv_sec = nap_ms / 1000,
+                                .tv_nsec = (long)(nap_ms % 1000) * 1000000 };
         clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
 
         HB_LOCK(ctx);
@@ -507,6 +508,7 @@ static void *hb_thread_main(void *arg)
         if (snap.cadence_ms == 0) { /* hot-reload can zero the cadence: idle ticks */
             if (snap.udp_fd >= 0)
                 close(snap.udp_fd);
+            last_send_ms = (uint64_t)hadc_now_ms();
             continue;
         }
 
@@ -1327,6 +1329,7 @@ static void age_peers(hadc_ctx_t *ctx)
     uint64_t now = (uint64_t)hadc_now_ms();
     uint32_t deadline;
     uint32_t flush_rids[HADC_MEMBERS_MAX];
+    struct in_addr flush_ips[HADC_MEMBERS_MAX];
     size_t n_flush = 0;
     HB_LOCK(ctx); /* the hb thread snapshots peer liveness for the seen bitmap */
     deadline = ctx->conf.cluster.election_deadline_ms;
@@ -1340,8 +1343,11 @@ static void age_peers(hadc_ctx_t *ctx)
             continue;
         }
         p->alive = now - p->last_seen_ms <= deadline;
-        if (was_alive && !p->alive && ctx->conf.members[i].sync_address.s_addr)
-            flush_rids[n_flush++] = ntohl(ctx->conf.members[i].sync_address.s_addr);
+        if (was_alive && !p->alive && ctx->conf.members[i].sync_address.s_addr) {
+            flush_rids[n_flush] = ntohl(ctx->conf.members[i].sync_address.s_addr);
+            flush_ips[n_flush] = ctx->conf.members[i].sync_address;
+            n_flush++;
+        }
     }
     HB_UNLOCK(ctx);
     /* Fast OSPF convergence: the cluster heartbeat is our fast failure detector,
@@ -1351,8 +1357,10 @@ static void age_peers(hadc_ctx_t *ctx)
      * takes the OSPF->HB order, so we must not take it HB->OSPF. Skipped during
      * a graceful restart, where the LSDB must not move. */
     if (n_flush && !hadc_cluster_graceful_active(ctx)) {
-        for (size_t i = 0; i < n_flush; i++)
+        for (size_t i = 0; i < n_flush; i++) {
             hadc_ospf_flush_lsas_of_rid(flush_rids[i]);
+            hadc_ospf_flush_lsas_of_peer(flush_ips[i]);
+        }
     }
 }
 

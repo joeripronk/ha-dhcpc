@@ -159,6 +159,8 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
         next.apply.demote_route_via_new_master != ctx->conf.apply.demote_route_via_new_master ||
         next.apply.demote_nat_bypass_mark != ctx->conf.apply.demote_nat_bypass_mark ||
         next.apply.demote_notrack != ctx->conf.apply.demote_notrack ||
+        next.apply.slave_wan_local_via_master != ctx->conf.apply.slave_wan_local_via_master ||
+        next.apply.slave_wan_local_table != ctx->conf.apply.slave_wan_local_table ||
         next.apply.gateway_probe != ctx->conf.apply.gateway_probe ||
         next.apply.gateway_probe_interval_ms != ctx->conf.apply.gateway_probe_interval_ms ||
         next.apply.gateway_probe_timeout_ms != ctx->conf.apply.gateway_probe_timeout_ms ||
@@ -213,9 +215,6 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
     hadc_ospf_unlock();
     hadc_log_set_level(ctx->conf.loglevel);
     hadc_info("reload(%s): %s -> %s", why, ctx->conf.base_path, changes);
-    hadc_validate_demote_route_config(ctx, why ? why : "reload");
-    if (mac_changed || interface_changed)
-        (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
 
     /* Cluster maintenance cadence depends on election deadline (heartbeat send
      * rate is driven by the hb thread and reads conf each tick). */
@@ -235,6 +234,9 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
                      "match the restored config", why);
         return -1;
     }
+    hadc_validate_demote_route_config(ctx, why ? why : "reload");
+    if (mac_changed || interface_changed)
+        (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
 
     /* Executor first: the address and routes move to the new interface before
      * the engine starts speaking on it. */
@@ -247,7 +249,13 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
         if (routing_changed)
             hadc_routing_reconcile(ctx, "reload");
         hadc_executor_desired(ctx, &ctx->lease, &desired);
-        hadc_executor_apply(ctx, &desired, "RELOAD");
+        if (hadc_executor_apply(ctx, &desired, "RELOAD") != 0) {
+            hadc_err("reload(%s): executor apply failed; keeping the config in use", why);
+            restore_conf(ctx, &prev);
+            arm_maint_timer(ctx);
+            hadc_gwping_start(ctx);
+            return -1;
+        }
         if ((ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) && cluster_addrs)
             hadc_executor_announce_cluster(ctx);
         if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)

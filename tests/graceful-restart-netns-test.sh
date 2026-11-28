@@ -121,6 +121,14 @@ printf %s "$S1b" | grep -q '"graceful_restart":{"active":true' && pass "graceful
 printf %s "$S1b" | grep -q '"neighbors_2way":1' && pass "adjacency restored after restart" || fail "adjacency not restored"
 printf %s "$S1b" | grep -q '"lsdb_self":[1-9]' && pass "self LSAs restored" || fail "self LSAs missing"
 
+ip netns exec "$NS1" "$BIN" --conf "$STATE/n1/ha-dhcpc.conf" \
+    --local-conf "$STATE/n1/ha-dhcpc-local.conf" ctl graceful-restart disable >/dev/null 2>&1 || true
+kill -TERM "${PIDS[1]}"
+for i in $(seq 1 12); do kill -0 "${PIDS[1]}" 2>/dev/null || break; sleep 1; done
+S1c=$(status "$NS1" "$STATE/n1")
+printf %s "$S1c" | grep -q '"graceful_restart":{"active":false' && pass "slave restart did not arm graceful" || fail "slave restart armed graceful"
+printf %s "$S1c" | grep -q '"role":"master"' && pass "master unchanged by slave restart" || fail "master changed by slave restart"
+
 printf 'result: %s passed, %s failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]] || exit 1
 exit 0

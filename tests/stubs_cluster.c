@@ -10,6 +10,7 @@
 #include "ha-dhcpc/reload.h"
 #include "ha-dhcpc/types.h"
 #include "internal.h"
+#include "ospf.h"
 
 /* cluster.c is unit-tested in isolation: everything it calls outside its own
  * translation unit is a no-op stub here. */
@@ -109,4 +110,12 @@ void hadc_ospf_flush_lsas_of_rid(uint32_t rid_host)
 {
     stub_ospf_flush_last_rid = rid_host;
     stub_ospf_flush_count++;
+}
+
+int stub_ospf_flush_peer_count;
+
+void hadc_ospf_flush_lsas_of_peer(struct in_addr peer_ip)
+{
+    (void)peer_ip;
+    stub_ospf_flush_peer_count++;
 }

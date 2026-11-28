@@ -21,6 +21,7 @@
 
 extern uint32_t stub_ospf_flush_last_rid;
 extern int stub_ospf_flush_count;
+extern int stub_ospf_flush_peer_count;
 
 static int hook_count;
 static hadc_role_t hook_old, hook_new;
@@ -135,6 +136,7 @@ int main(void)
      * cadence instead of waiting for the OSPF dead timer. */
     hook_count = 0;
     stub_ospf_flush_count = 0;
+    stub_ospf_flush_peer_count = 0;
     setup(&ctx);
     ctx.role = HADC_ROLE_MASTER;
     inet_pton(AF_INET, "10.10.0.2", &ctx.conf.members[1].sync_address);
@@ -145,12 +147,15 @@ int main(void)
         return fail("dead peer did not flush its LSAs");
     if (stub_ospf_flush_last_rid != 0x0a0a0002u)
         return fail("flush used the wrong router-id");
+    if (stub_ospf_flush_peer_count != 1)
+        return fail("dead peer did not flush by neighbor router-id");
     hadc_cluster_heartbeat(&ctx);
-    if (stub_ospf_flush_count != 1)
+    if (stub_ospf_flush_count != 1 || stub_ospf_flush_peer_count != 1)
         return fail("flush repeated for an already-dead peer");
 
     /* During a graceful restart the LSDB must not move: no flush. */
     stub_ospf_flush_count = 0;
+    stub_ospf_flush_peer_count = 0;
     setup(&ctx);
     ctx.role = HADC_ROLE_MASTER;
     inet_pton(AF_INET, "10.10.0.2", &ctx.conf.members[1].sync_address);
@@ -158,7 +163,7 @@ int main(void)
     ctx.peers[1].last_seen_ms = now_ms() - 5000;
     ctx.graceful_restart_until_ms = realtime_ms() + 100000;
     hadc_cluster_heartbeat(&ctx);
-    if (stub_ospf_flush_count != 0)
+    if (stub_ospf_flush_count != 0 || stub_ospf_flush_peer_count != 0)
         return fail("flush fired during graceful restart");
 
     /* Normal startup decision: with no live master claim in the window, the

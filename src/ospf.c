@@ -1121,6 +1121,23 @@ void hadc_ospf_flush_lsas_of_rid(uint32_t rid_host)
     OSPF_UNLOCK();
 }
 
+void hadc_ospf_flush_lsas_of_peer(struct in_addr peer_ip)
+{
+    if (!g_ospf.enabled || peer_ip.s_addr == 0)
+        return;
+    OSPF_LOCK();
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (!n->in_use || n->state < NSTATE_2WAY || n->ip.s_addr != peer_ip.s_addr)
+            continue;
+        uint32_t rid = n->router_id;
+        if (rid && rid != g_ospf.router_id)
+            flush_lsas_maxage_adv(htonl(rid));
+        break;
+    }
+    OSPF_UNLOCK();
+}
+
 
 
 static void build_hello(uint8_t *buf, size_t *outlen, ospf_if_t *iface)
@@ -1431,7 +1448,7 @@ static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, 
     memcpy(&nlsas, pkt + sizeof(ospf_hdr_t), 4);
     nlsas = ntohl(nlsas);
     size_t off = sizeof(ospf_hdr_t) + 4;
-    ospf_lsa_hdr_t acks[32];
+    ospf_lsa_hdr_t acks[OSPF_MAX_LSAS];
     size_t nack = 0;
     bool changed = false;
     for (uint32_t i = 0; i < nlsas && off + sizeof(ospf_lsa_hdr_t) <= len; i++) {
@@ -1444,7 +1461,7 @@ static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, 
                 if (install_lsa(pkt + off, llen))
                     changed = true;
             }
-            if (nack < 32)
+            if (nack < OSPF_MAX_LSAS)
                 acks[nack++] = *lh;
         } else {
             char sbuf[INET_ADDRSTRLEN];
@@ -1453,14 +1470,20 @@ static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, 
         off += llen;
     }
     if (nack) {
-        uint8_t ackpkt[OSPF_MTU];
-        size_t alen = 0;
-        build_lsack(acks, nack, ackpkt, &alen);
-        /* direct ack to sender if possible, else multicast */
-        if (iface && iface->ifindex)
-            send_to(src, iface->ifindex, ackpkt, alen);
-        else
-            send_allspfrouters(ackpkt, alen);
+        size_t acked = 0;
+        while (acked < nack) {
+            uint8_t ackpkt[OSPF_MTU];
+            size_t alen = 0;
+            build_lsack(acks + acked, nack - acked, ackpkt, &alen);
+            size_t nthis = (alen - sizeof(ospf_hdr_t)) / sizeof(ospf_lsa_hdr_t);
+            if (!nthis)
+                break;
+            acked += nthis;
+            if (iface && iface->ifindex)
+                send_to(src, iface->ifindex, ackpkt, alen);
+            else
+                send_allspfrouters(ackpkt, alen);
+        }
     }
     /* remove satisfied requests from sender and advance Loading->Full */
     ospf_neighbor_t *sender = NULL;
@@ -2116,6 +2139,13 @@ bool hadc_ospf_persist_dirty(hadc_ctx_t *ctx)
     return dirty;
 }
 
+void hadc_ospf_persist_mark_dirty(void)
+{
+    OSPF_LOCK();
+    g_ospf.persist_dirty = true;
+    OSPF_UNLOCK();
+}
+
 void hadc_ospf_originate(hadc_ctx_t *ctx,
                          const struct in_addr *public_ip32, bool want_pub,
                          bool want_default_route,
@@ -2578,6 +2608,8 @@ static size_t ospf_learned_routes_locked(hadc_ctx_t *ctx, hadc_ospf_learned_rout
             memcpy(&mask, e->body, 4);
             memcpy(&metric, e->body + 4, 4);
             metric = ntohl(metric) & 0x00ffffffu;
+            if (pfx.s_addr == 0 && mask.s_addr == 0)
+                continue;
             ok = (nh.s_addr != 0 && nexthop_on_fabric(nh));
         }
         if (!ok)
@@ -2827,7 +2859,7 @@ void hadc_ospf_collect_self_lsas(void *arr)
         char hx[2 * OSPF_MTU + 1];
         size_t n = g_ospf.lsdb[i].body_len;
         hadc_hex_encode(g_ospf.lsdb[i].body, n, hx, sizeof(hx));
-        json_array_append_new(a, json_pack("{s:i, s:I, s:I, s:i, s:s}", "type",
+        json_array_append_new(a, json_pack("{s:I, s:I, s:I, s:I, s:s}", "type",
                                            (json_int_t)g_ospf.lsdb[i].hdr.type, "id",
                                            (json_int_t)ntohl(g_ospf.lsdb[i].hdr.id), "seq",
                                            (json_int_t)ntohl(g_ospf.lsdb[i].hdr.seq), "age",

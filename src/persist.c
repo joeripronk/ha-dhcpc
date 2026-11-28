@@ -13,6 +13,7 @@
 #include "ha-dhcpc/persist.h"
 #include "ha-dhcpc/log.h"
 #include "internal.h"
+#include "ospf.h"
 
 static char g_path[HADC_PATH_MAX];
 
@@ -129,8 +130,8 @@ static int persist_write_file(const char *path, const char *json)
         fclose(f);
         return -1;
     }
-    if (fsync(fileno(f)) != 0) {
-        hadc_err("persist: fsync %s failed: %s", tmp, strerror(errno));
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
+        hadc_err("persist: flush %s failed: %s", path, strerror(errno));
         fclose(f);
         unlink(tmp);
         return -1;
@@ -179,8 +180,10 @@ static void persist_write_task(void *arg)
     persist_write_req_t *r = arg;
     /* No caller consumes hadc_persist_save()'s result, so surface the failure
      * here (persist_write_file also logs the specific reason). */
-    if (persist_write_file(r->path, r->json) != 0)
+    if (persist_write_file(r->path, r->json) != 0) {
         hadc_err("persist: offloaded write of %s failed", r->path);
+        hadc_ospf_persist_mark_dirty();
+    }
     free(r->path);
     free(r->json);
     free(r);

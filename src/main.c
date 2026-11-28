@@ -203,8 +203,8 @@ static void periodic_ready(hadc_ctx_t *ctx, int fd)
     /* Offload audit/gwping/routing maintenance to the serialized worker so the
      * main loop stays responsive to heartbeats. */
     hadc_maint_post_tick(ctx);
-    if (hadc_ospf_persist_dirty(ctx))
-        hadc_persist_save(ctx);
+    if (hadc_ospf_persist_dirty(ctx) && hadc_persist_save(ctx) != 0)
+        hadc_ospf_persist_mark_dirty();
 }
 
 static void handoff_hold_complete(hadc_ctx_t *ctx, const char *reason)
@@ -255,7 +255,8 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
         ctx->running = false;
         return;
     }
-    if (!force && !hadc_cluster_graceful_active(ctx)) {
+    bool is_master = (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
+    if (!force && is_master && !hadc_cluster_graceful_active(ctx)) {
         hadc_info("signal %u received; enabling graceful restart before shutdown", si.ssi_signo);
         hadc_cluster_set_graceful_restart(ctx, true);
     }
@@ -265,7 +266,6 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
         ctx->running = false;
         return;
     }
-    bool is_master = (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
     if (force) {
         hadc_warn("signal %u received; shutting down without handoff", si.ssi_signo);
         ctx->shutting_down = true;
@@ -1439,6 +1439,10 @@ int main(int argc, char **argv)
     hadc_dhcpcore_start(ctx); /* master-only; no-op on slaves */
 
     ctx->maintfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (ctx->maintfd < 0) {
+        hadc_err("main: timerfd_create(maintenance) failed: %s", strerror(errno));
+        return 1;
+    }
     {
         uint32_t maint_ms = hadc_cluster_maint_interval_ms(ctx);
         struct itimerspec its = {
@@ -1452,6 +1456,10 @@ int main(int argc, char **argv)
     hadc_loop_add(ctx, ctx->maintfd, heartbeat_ready, 0);
 
     ctx->periodicfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (ctx->periodicfd < 0) {
+        hadc_err("main: timerfd_create(periodic) failed: %s", strerror(errno));
+        return 1;
+    }
     struct itimerspec pits = {
         .it_interval = { .tv_sec = 1, .tv_nsec = 0 },
         .it_value = { .tv_sec = 1, .tv_nsec = 0 },

@@ -901,6 +901,26 @@ int main(void)
         }
     }
 
+    {
+        char sbuf[1024];
+        snprintf(sbuf, sizeof(sbuf), "%ssignal:\n  sigterm_action: now\n  sigint_action: handoff\n", BASE_NOMAC);
+        write_file(base, sbuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0)
+            fail("signal actions load");
+        else if (conf.signal.sigterm_action != HADC_SHUTDOWN_NOW ||
+                 conf.signal.sigint_action != HADC_SHUTDOWN_HANDOFF)
+            fail("signal actions parsed wrong");
+        else
+            ok("signal actions parsed");
+
+        snprintf(sbuf, sizeof(sbuf), "%ssignal:\n  sigterm_action: bogus\n", BASE_NOMAC);
+        write_file(base, sbuf);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) == 0)
+            fail("bad signal action should be refused");
+        else
+            ok("bad signal action refused");
+    }
+
     /* cluster.startup_wait_ms: defaults to the takeover ack budget
      * (apply.handoff_hold_ms); a tuned budget is inherited, an explicit value
      * wins, and out-of-range values are refused. */
