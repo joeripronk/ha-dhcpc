@@ -25,6 +25,10 @@ VIP2_CIDR="${VIP2_CIDR:-192.168.102.1/24}"
 VIP1_NET="${VIP1_NET:-192.168.101.0/24}"
 VIP2_NET="${VIP2_NET:-192.168.102.0/24}"
 STALE_GW="${STALE_GW:-10.0.0.254}"
+ORPHAN_GW="${ORPHAN_GW:-10.0.0.253}"
+VIP2B_IF="${VIP2B_IF:-vip2b}"
+VIP2B_CIDR="${VIP2B_CIDR:-192.168.103.1/24}"
+VIP2B_NET="${VIP2B_NET:-192.168.103.0/24}"
 WAIT_SEC="${WAIT_SEC:-45}"
 PASS=0
 FAIL=0
@@ -61,6 +65,11 @@ mkdir -p "$STATE_BASE/$NS1" "$STATE_BASE/$NS2"
 
 write_conf() {
     local dir="$1" self="$2" sync="$3" fab_if="$4" dhcp_if="$5" vip_if="$6" vip_cidr="$7"
+    local extra_vif="${8:-}" extra_cidr="${9:-}"
+    local addr_lines="    $vip_if: [$vip_cidr]"
+    if [[ -n "$extra_vif" && -n "$extra_cidr" ]]; then
+        addr_lines+=$'\n'"    $extra_vif: [$extra_cidr]"
+    fi
     cat >"$dir/ha-dhcpc.conf" <<EOF
 designated_master: $self
 master_mac: "02:00:00:00:00:01"
@@ -74,7 +83,7 @@ cluster:
   quorum: none
   cluster_timeout_ms: 0
   addresses:
-    $vip_if: [$vip_cidr]
+$addr_lines
 default_role: master
 dhcp:
   retention: "off"
@@ -116,10 +125,12 @@ for ns in "$NS1" "$NS2"; do
 done
 ip netns exec "$NS1" ip link add "$VIP1_IF" type dummy 2>/dev/null || true
 ip netns exec "$NS2" ip link add "$VIP2_IF" type dummy 2>/dev/null || true
+ip netns exec "$NS2" ip link add "$VIP2B_IF" type dummy 2>/dev/null || true
 ip netns exec "$NS1" ip link add "$DHCP1_IF" type dummy 2>/dev/null || true
 ip netns exec "$NS2" ip link add "$DHCP2_IF" type dummy 2>/dev/null || true
 ip netns exec "$NS1" ip link set "$VIP1_IF" up
 ip netns exec "$NS2" ip link set "$VIP2_IF" up
+ip netns exec "$NS2" ip link set "$VIP2B_IF" up
 ip netns exec "$NS1" ip link set "$DHCP1_IF" up
 ip netns exec "$NS2" ip link set "$DHCP2_IF" up
 ip netns exec "$NS1" ip addr add "$FAB1_CIDR" dev "$V1"
@@ -133,8 +144,13 @@ ip netns exec "$NS2" ip link set "$V2" up multicast on
 # rejects an exact prefix/gateway/metric match).
 ip netns exec "$NS1" ip route add "$VIP2_NET" via "$STALE_GW" dev "$V1" onlink metric 100
 
+# A route in our own RTPROT_OSPF namespace with a stale nexthop (e.g. left in
+# the kernel by a previous instance that used the old router id) must be
+# replaced by the newly learned nexthop.
+ip netns exec "$NS1" ip route add "$VIP2B_NET" via "$ORPHAN_GW" dev "$V1" proto ospf metric 50
+
 write_conf "$STATE_BASE/$NS1" node1 "$FAB1_IP" "$V1" "$DHCP1_IF" "$VIP1_IF" "$VIP1_CIDR"
-write_conf "$STATE_BASE/$NS2" node2 "$FAB2_IP" "$V2" "$DHCP2_IF" "$VIP2_IF" "$VIP2_CIDR"
+write_conf "$STATE_BASE/$NS2" node2 "$FAB2_IP" "$V2" "$DHCP2_IF" "$VIP2_IF" "$VIP2_CIDR" "$VIP2B_IF" "$VIP2B_CIDR"
 
 start_node() {
     local ns="$1" dir="$2" logf="$3"
@@ -209,6 +225,16 @@ if [[ "$(printf '%s\n' "$PREEXISTING" | grep -c .)" -eq 1 ]] &&
     pass "pre-existing route to $VIP2_NET kept, OSPF route not installed on top"
 else
     fail "pre-existing route to $VIP2_NET was replaced or OSPF route added (routes: $PREEXISTING)"
+fi
+
+ORPHAN_ROUTE="$(ip netns exec "$NS1" ip route show "$VIP2B_NET" 2>&1 || true)"
+log "--- node1 route to $VIP2B_NET (was via $ORPHAN_GW) ---"
+printf '%s\n' "$ORPHAN_ROUTE"
+if printf '%s' "$ORPHAN_ROUTE" | grep -Fq "$FAB2_IP" &&
+   ! printf '%s' "$ORPHAN_ROUTE" | grep -Fq "$ORPHAN_GW"; then
+    pass "stale proto ospf route to $VIP2B_NET replaced with learned nexthop $FAB2_IP"
+else
+    fail "stale proto ospf route to $VIP2B_NET not replaced (routes: $ORPHAN_ROUTE)"
 fi
 if printf '%s' "$ROUTE2" | grep -Fq "192.168.101.0/24"; then
     pass "node2 installed route to node1 VIP subnet"

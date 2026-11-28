@@ -276,13 +276,16 @@ static int rtmsg_send(int type, unsigned flags, struct in_addr prefix, unsigned 
 typedef struct {
     struct in_addr prefix;
     unsigned prefixlen;
+    struct in_addr nexthop; /* RTA_GATEWAY, zero for routes without one */
+    uint8_t protocol;       /* rtm_protocol: who owns the route */
 } hadc_kernel_route_t;
 
-/* Snapshot the destination of every IPv4 route in the kernel. RTM_GETROUTE with
- * a single RTA_DST is a host lookup (it answers with a /32 for the queried
- * address), so it cannot tell us whether a route to a whole network exists. A
- * dump is required. Callers treat an exact (prefix, prefixlen) match as "a
- * route to this network already exists", whoever installed it. */
+/* Snapshot every IPv4 route in the main table. RTM_GETROUTE with a single RTA_DST
+ * is a host lookup (it answers with a /32 for the queried address), so it cannot
+ * tell us whether a route to a whole network exists. A dump is required. Both
+ * the gateway and the protocol are recorded: a route in our own RTPROT_OSPF
+ * namespace may be replaced when its nexthop changes, while a route owned by
+ * anyone else is left alone. */
 static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
 {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
@@ -300,7 +303,7 @@ static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
     req.nh.nlmsg_seq = 1;
     req.nh.nlmsg_pid = 0;
     req.rt.rtm_family = AF_INET;
-    /* rtm_table = RT_TABLE_UNSPEC: dump all tables. */
+    /* rtm_table = RT_TABLE_UNSPEC: dump all tables, filter below. */
 
     struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
     size_t n = 0;
@@ -319,15 +322,26 @@ static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
                 if (nh->nlmsg_type != RTM_NEWROUTE || n >= max)
                     continue;
                 struct rtmsg *rt = NLMSG_DATA(nh);
+                if (rt->rtm_family != AF_INET || rt->rtm_table != RT_TABLE_MAIN)
+                    continue;
+                bool have_dst = false;
+                struct in_addr dst = {0}, gw = {0};
                 int rem = NLMSG_PAYLOAD(nh, sizeof(struct rtmsg));
                 for (struct rtattr *a = RTM_RTA(rt); RTA_OK(a, rem); a = RTA_NEXT(a, rem)) {
-                    if (a->rta_type == RTA_DST && RTA_PAYLOAD(a) == sizeof(out[0].prefix.s_addr)) {
-                        memcpy(&out[n].prefix.s_addr, RTA_DATA(a), sizeof(out[0].prefix.s_addr));
-                        out[n].prefixlen = rt->rtm_dst_len;
-                        n++;
-                        break;
+                    if (a->rta_type == RTA_DST && RTA_PAYLOAD(a) == sizeof(dst.s_addr)) {
+                        memcpy(&dst.s_addr, RTA_DATA(a), sizeof(dst.s_addr));
+                        have_dst = true;
+                    } else if (a->rta_type == RTA_GATEWAY && RTA_PAYLOAD(a) == sizeof(gw.s_addr)) {
+                        memcpy(&gw.s_addr, RTA_DATA(a), sizeof(gw.s_addr));
                     }
                 }
+                if (!have_dst)
+                    continue;
+                out[n].prefix = dst;
+                out[n].prefixlen = rt->rtm_dst_len;
+                out[n].nexthop = gw;
+                out[n].protocol = rt->rtm_protocol;
+                n++;
             }
         }
     }
@@ -336,14 +350,47 @@ done:
     return n;
 }
 
-static bool kernel_route_present(const hadc_kernel_route_t *routes, size_t nroutes,
-                                 struct in_addr prefix, unsigned prefixlen)
+typedef enum {
+    KERNEL_ROUTE_FREE,      /* no route for this destination: safe to install */
+    KERNEL_ROUTE_OURS,      /* our route already has the wanted nexthop */
+    KERNEL_ROUTE_STALE,     /* our route has another nexthop, kept during grace */
+    KERNEL_ROUTE_FOREIGN    /* connected/static/other daemon: never touch */
+} kernel_route_disposition_t;
+
+/* Decide what to do about an existing kernel route for a destination we want.
+ * Only RTPROT_OSPF routes are ours to replace: that protocol is routing.c's
+ * namespace, including routes orphaned in the kernel by a process restart. A
+ * changed nexthop is withdrawn so the wanted one can be installed. During a
+ * graceful restart the old nexthop is left in place until the window ends. */
+static kernel_route_disposition_t
+kernel_route_disposition(const hadc_kernel_route_t *routes, size_t nroutes,
+                         const hadc_routing_installed_t *want, bool replace_stale)
 {
+    kernel_route_disposition_t result = KERNEL_ROUTE_FREE;
     for (size_t i = 0; i < nroutes; i++) {
-        if (routes[i].prefixlen == prefixlen && routes[i].prefix.s_addr == prefix.s_addr)
-            return true;
+        const hadc_kernel_route_t *kr = &routes[i];
+        if (kr->prefixlen != want->prefixlen || kr->prefix.s_addr != want->prefix.s_addr)
+            continue;
+        if (kr->protocol != RTPROT_OSPF) {
+            result = KERNEL_ROUTE_FOREIGN;
+            continue;
+        }
+        if (kr->nexthop.s_addr == want->nexthop.s_addr) {
+            result = KERNEL_ROUTE_OURS;
+            continue;
+        }
+        if (!replace_stale) {
+            if (result != KERNEL_ROUTE_FOREIGN)
+                result = KERNEL_ROUTE_STALE;
+            continue;
+        }
+        char p[INET_ADDRSTRLEN], old[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &kr->prefix, p, sizeof(p));
+        inet_ntop(AF_INET, &kr->nexthop, old, sizeof(old));
+        hadc_dbg("routing: replacing stale OSPF route %s/%u via %s", p, want->prefixlen, old);
+        rtmsg_send(RTM_DELROUTE, NLM_F_ACK, kr->prefix, kr->prefixlen, kr->nexthop);
     }
-    return false;
+    return result;
 }
 
 static bool nexthop_reachable_on_fabric(struct in_addr nh, struct ifaddrs *ifas)
@@ -363,6 +410,7 @@ static bool nexthop_reachable_on_fabric(struct in_addr nh, struct ifaddrs *ifas)
 static void apply_learned_routes(hadc_ctx_t *ctx)
 {
     struct ifaddrs *ifas = NULL;
+    bool graceful = hadc_cluster_graceful_active(ctx);
 
     if (!g_rs.accept_default_route && strcmp(g_rs.backend, "stub") == 0) {
         /* even if not accepting default, still allow non-default prefix install? accept flag
@@ -407,7 +455,7 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
      * briefly drops to Init, its nexthop cannot be resolved, and the resulting
      * smaller want[] would otherwise withdraw routes that must survive the
      * restart. Newly wanted routes are still installed below. */
-    if (hadc_cluster_graceful_active(ctx)) {
+    if (graceful) {
         /* Don't withdraw anything, but still mark already-installed routes so
          * the install loop below doesn't re-add them needlessly. A route whose
          * nexthop changed mid-grace keeps its old one until the window ends. */
@@ -445,20 +493,23 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     }
 
     /* Snapshot after removals so routes we just withdrew are not mistaken for
-     * externally owned ones. Any remaining exact destination is left alone. */
+     * externally owned ones. A route left with a different nexthop in our own
+     * RTPROT_OSPF namespace is stale (e.g. orphaned by a restart) and replaced;
+     * routes owned by anyone else are left alone. */
     hadc_kernel_route_t kernel_routes[HADC_ROUTING_MAX_KERNEL_ROUTES];
     size_t nkernel = nwant ? kernel_routes_snapshot(kernel_routes, HADC_ROUTING_MAX_KERNEL_ROUTES) : 0;
 
     for (size_t j = 0; j < ntodo; j++) {
         if (!todo[j].valid) continue;
         if (g_rs.n_installed >= HADC_ROUTING_MAX_INSTALLED) break;
-        /* Never install on top of a route that already exists for this network,
-         * whoever owns it (connected, static, another daemon). */
-        if (kernel_route_present(kernel_routes, nkernel, todo[j].prefix, todo[j].prefixlen)) {
+        kernel_route_disposition_t disp =
+            kernel_route_disposition(kernel_routes, nkernel, &todo[j], !graceful);
+        if (disp != KERNEL_ROUTE_FREE) {
             char p[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &todo[j].prefix, p, sizeof(p));
-            hadc_dbg("routing: route to %s/%u already exists, not installing OSPF route",
-                     p, todo[j].prefixlen);
+            if (disp == KERNEL_ROUTE_FOREIGN)
+                hadc_dbg("routing: route to %s/%u already exists, not installing OSPF route",
+                         p, todo[j].prefixlen);
             continue;
         }
         /* avoid replacing unrelated/direct routes: try create-only first */
