@@ -116,7 +116,7 @@ void hadc_promotion_finalize_complete(hadc_ctx_t *ctx, const char *reason);
  * (apply.master_backup_gateway). */
 void hadc_gwping_start(hadc_ctx_t *ctx);
 void hadc_gwping_stop(hadc_ctx_t *ctx);
-void hadc_gwping_tick(hadc_ctx_t *ctx);
+bool hadc_gwping_tick(hadc_ctx_t *ctx); /* true when the reachability verdict changed */
 
 /* True while this node must own the primary forwarding path (lease default
  * route): as master, during a handoff hold and its post-handoff grace, and as

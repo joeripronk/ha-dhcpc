@@ -15,7 +15,7 @@ PKGENV := $(if $(SYSROOT),PKG_CONFIG_SYSROOT_DIR=$(SYSROOT) PKG_CONFIG_PATH=$(SY
 PKG_CONFIG ?= pkg-config
 HADC_VERSION ?= $(shell git describe --tags --dirty --always 2>/dev/null || echo dev)
 HADC_BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-override CFLAGS += -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -O2 -g -pthread -Iinclude -Isrc -Isrc/dhcp -MMD -MP $(SYSROOT_FLAGS) $(shell $(PKGENV) $(PKG_CONFIG) --cflags $(PKG)) -DHADC_VERSION=\"$(HADC_VERSION)\" -DHADC_BUILD_TIME=\"$(HADC_BUILD_TIME)\"
+override CFLAGS += -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -O2 -g -flto -pthread -Iinclude -Isrc -Isrc/dhcp -MMD -MP $(SYSROOT_FLAGS) $(shell $(PKGENV) $(PKG_CONFIG) --cflags $(PKG)) -DHADC_VERSION=\"$(HADC_VERSION)\" -DHADC_BUILD_TIME=\"$(HADC_BUILD_TIME)\"
 override LDLIBS += $(shell $(PKGENV) $(PKG_CONFIG) --libs $(PKG)) $(LDFLAGS)
 
 SRCS := $(wildcard src/*.c) $(wildcard src/dhcp/*.c)

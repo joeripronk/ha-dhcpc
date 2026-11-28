@@ -56,6 +56,7 @@
 /* Promotion reinstalls each shadow entry with DELETE+CREATE, so allow two
  * slots per shadow entry plus headroom. */
 #define HADC_CT_APPLY_PENDING_MAX (2 * HADC_CT_SHADOW_MAX + 256)
+#define HADC_CT_APPLY_HASH 16384 /* power of two, >= 2 * pending slots */
 #define HADC_CT_APPLY_ACK_MS 1000
 #define HADC_CT_APPLY_MAX_RETRIES 3
 #define HADC_CT_DUMP_EVENT_BUF_MAX 2048
@@ -163,7 +164,8 @@ typedef struct {
     uint8_t tx_partial_type;
     bool tx_partial_counted;
     uint8_t rxbuf[HADC_CT_MAX_FRAME + sizeof(hadc_ct_hdr_t)];
-    size_t rxlen;
+    size_t rxlen;   /* end of valid bytes in rxbuf */
+    size_t rxhead;  /* start of unparsed bytes; consumed frames are not shifted */
 } hadc_ct_peer_t;
 
 typedef struct {
@@ -185,7 +187,14 @@ typedef struct {
     uint8_t retries;
     uint64_t next_retry_ms;
     bool in_use;
+    int32_t seq_next; /* next slot in the seq hash bucket, -1 = end */
 } hadc_ct_apply_pending_t;
+
+typedef struct {
+    uint64_t at;
+    uint32_t seq;
+    uint32_t slot;
+} hadc_ct_retry_ent_t;
 
 typedef struct {
     hadc_ct_entry_v1_t e;
@@ -209,6 +218,13 @@ struct hadc_conntrack {
     uint32_t ctnl_dump_seq;
     uint32_t ctnl_apply_seq;
     hadc_ct_apply_pending_t apply_pending[HADC_CT_APPLY_PENDING_MAX];
+    /* O(1) pending-slot management: free stack, seq-indexed lookup and a
+     * lazy min-heap of retry deadlines (stale entries are dropped on pop). */
+    uint32_t apply_free[HADC_CT_APPLY_PENDING_MAX];
+    size_t apply_nfree;
+    int32_t apply_by_seq[HADC_CT_APPLY_HASH];
+    hadc_ct_retry_ent_t apply_heap[HADC_CT_APPLY_PENDING_MAX];
+    size_t apply_heap_n;
     hadc_ct_dump_ev_t dump_event_buf[HADC_CT_DUMP_EVENT_BUF_MAX];
     size_t dump_event_count;
     bool dump_event_overflow;
@@ -258,11 +274,15 @@ struct hadc_conntrack {
     hadc_ct_shadow_ent_t shadow[HADC_CT_SHADOW_MAX];
     size_t n_shadow;
     int16_t shadow_buckets[HADC_CT_SHADOW_HASH];
+    uint32_t shadow_free[HADC_CT_SHADOW_MAX]; /* stack of reusable invalid slots */
+    size_t shadow_nfree;
+    uint32_t shadow_evict_cursor; /* rotating cursor for bounded eviction scan */
 
     hadc_ct_status_t st;
     uint64_t last_helper_refresh_ms;
     uint64_t last_resync_ms;
     uint64_t last_timer_sync_ms;
+    uint64_t last_prune_ms;
     uint32_t generation;
 
     /* last snapshot comparison vs authoritative master (slave-side) */
@@ -311,6 +331,7 @@ static void close_peer(hadc_ct_peer_t *p)
     p->accepted = false;
     p->snapshot_active = false;
     p->rxlen = 0;
+    p->rxhead = 0;
     p->txq_head = p->txq_tail = p->txq_count = 0;
     p->tx_partial_len = 0;
     p->tx_partial_off = 0;
@@ -599,6 +620,123 @@ static void ctnl_abort_dump(struct hadc_conntrack *ct)
     ct->dump_failed = true; /* never let a slave prune on a partial dump */
 }
 
+static uint32_t apply_seq_hash(uint32_t seq)
+{
+    seq ^= seq >> 16;
+    seq *= 0x7feb352du;
+    seq ^= seq >> 15;
+    seq *= 0x846ca68bu;
+    seq ^= seq >> 16;
+    return seq & (HADC_CT_APPLY_HASH - 1);
+}
+
+static void ct_apply_reset(struct hadc_conntrack *ct)
+{
+    memset(ct->apply_pending, 0, sizeof(ct->apply_pending));
+    memset(ct->apply_by_seq, 0xff, sizeof(ct->apply_by_seq));
+    for (size_t i = 0; i < HADC_CT_APPLY_PENDING_MAX; i++)
+        ct->apply_free[i] = (uint32_t)i;
+    ct->apply_nfree = HADC_CT_APPLY_PENDING_MAX;
+    ct->apply_heap_n = 0;
+}
+
+static void ct_apply_index_put(struct hadc_conntrack *ct, hadc_ct_apply_pending_t *ap)
+{
+    uint32_t b = apply_seq_hash(ap->seq);
+    ap->seq_next = ct->apply_by_seq[b];
+    ct->apply_by_seq[b] = (int32_t)(ap - ct->apply_pending);
+}
+
+static hadc_ct_apply_pending_t *ctnl_find_apply(struct hadc_conntrack *ct, uint32_t seq)
+{
+    if (!ct || seq == 0)
+        return NULL;
+    int32_t slot = ct->apply_by_seq[apply_seq_hash(seq)];
+    while (slot >= 0) {
+        hadc_ct_apply_pending_t *ap = &ct->apply_pending[slot];
+        if (ap->seq == seq)
+            return ap;
+        slot = ap->seq_next;
+    }
+    return NULL;
+}
+
+static void ctnl_release_apply(struct hadc_conntrack *ct, hadc_ct_apply_pending_t *ap)
+{
+    if (!ap || !ap->in_use)
+        return;
+    uint32_t b = apply_seq_hash(ap->seq);
+    int32_t *pp = &ct->apply_by_seq[b];
+    while (*pp >= 0 && *pp != (int32_t)(ap - ct->apply_pending))
+        pp = &ct->apply_pending[*pp].seq_next;
+    if (*pp >= 0)
+        *pp = ap->seq_next;
+    ap->seq_next = -1;
+    ap->in_use = false;
+    if (ct->apply_nfree < HADC_CT_APPLY_PENDING_MAX)
+        ct->apply_free[ct->apply_nfree++] = (uint32_t)(ap - ct->apply_pending);
+    /* Heap entry becomes stale and is discarded when it reaches the root. */
+}
+
+static void apply_heap_push(struct hadc_conntrack *ct, uint64_t at, uint32_t seq, uint32_t slot)
+{
+    if (at == 0)
+        return;
+    if (ct->apply_heap_n >= HADC_CT_APPLY_PENDING_MAX) {
+        size_t w = 0;
+        for (size_t r = 0; r < ct->apply_heap_n; r++) {
+            hadc_ct_retry_ent_t e = ct->apply_heap[r];
+            const hadc_ct_apply_pending_t *ap = &ct->apply_pending[e.slot];
+            if (ap->in_use && ap->seq == e.seq && ap->next_retry_ms == e.at)
+                ct->apply_heap[w++] = e;
+        }
+        ct->apply_heap_n = w;
+        if (ct->apply_heap_n >= HADC_CT_APPLY_PENDING_MAX)
+            return; /* all entries live: keep the earliest deadlines already queued */
+    }
+    size_t i = ct->apply_heap_n++;
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (ct->apply_heap[parent].at <= at)
+            break;
+        ct->apply_heap[i] = ct->apply_heap[parent];
+        i = parent;
+    }
+    ct->apply_heap[i].at = at;
+    ct->apply_heap[i].seq = seq;
+    ct->apply_heap[i].slot = slot;
+}
+
+static hadc_ct_retry_ent_t apply_heap_pop(struct hadc_conntrack *ct)
+{
+    hadc_ct_retry_ent_t root = ct->apply_heap[0];
+    hadc_ct_retry_ent_t last = ct->apply_heap[--ct->apply_heap_n];
+    if (ct->apply_heap_n > 0) {
+        size_t i = 0;
+        for (;;) {
+            size_t child = 2 * i + 1;
+            if (child >= ct->apply_heap_n)
+                break;
+            if (child + 1 < ct->apply_heap_n &&
+                ct->apply_heap[child + 1].at < ct->apply_heap[child].at)
+                child++;
+            if (last.at <= ct->apply_heap[child].at)
+                break;
+            ct->apply_heap[i] = ct->apply_heap[child];
+            i = child;
+        }
+        ct->apply_heap[i] = last;
+    }
+    return root;
+}
+
+static void apply_schedule(struct hadc_conntrack *ct, hadc_ct_apply_pending_t *ap, uint64_t at)
+{
+    ap->next_retry_ms = at;
+    if (at)
+        apply_heap_push(ct, at, ap->seq, (uint32_t)(ap - ct->apply_pending));
+}
+
 static void ctnl_close(struct hadc_conntrack *ct)
 {
     if(ct->ctnl_fd>=0) close(ct->ctnl_fd);
@@ -609,7 +747,7 @@ static void ctnl_close(struct hadc_conntrack *ct)
     ct->ctnl_dump_start_ms = 0;
     ct->dump_event_count = 0;
     ct->dump_event_overflow = false;
-    memset(ct->apply_pending, 0, sizeof(ct->apply_pending));
+    ct_apply_reset(ct);
 }
 static int ctnl_open(struct hadc_conntrack *ct, bool subscribe_events)
 {
@@ -636,7 +774,7 @@ static int ctnl_open(struct hadc_conntrack *ct, bool subscribe_events)
     ct->ctnl_fd=fd;
     ct->ctnl_subscribed = subscribe_events;
     ct->ctnl_apply_seq = 1;
-    memset(ct->apply_pending, 0, sizeof(ct->apply_pending));
+    ct_apply_reset(ct);
     return 0;
 }
 static int ctnl_request_dump(struct hadc_conntrack *ct)
@@ -894,8 +1032,14 @@ static void shadow_hash_init(struct hadc_conntrack *ct)
 {
     for (size_t i = 0; i < HADC_CT_SHADOW_HASH; i++)
         ct->shadow_buckets[i] = -1;
-    for (size_t i = 0; i < HADC_CT_SHADOW_MAX; i++)
+    ct->n_shadow = 0;
+    ct->shadow_nfree = HADC_CT_SHADOW_MAX;
+    ct->shadow_evict_cursor = 0;
+    for (size_t i = 0; i < HADC_CT_SHADOW_MAX; i++) {
         ct->shadow[i].hnext = -1;
+        ct->shadow[i].valid = false;
+        ct->shadow_free[HADC_CT_SHADOW_MAX - 1 - i] = (uint32_t)i;
+    }
 }
 
 static hadc_ct_shadow_ent_t *shadow_find(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t *e)
@@ -934,46 +1078,69 @@ static void shadow_link(struct hadc_conntrack *ct, hadc_ct_shadow_ent_t *s)
     ct->shadow_buckets[b] = (int16_t)idx;
 }
 
+/* Invalidate a shadow slot and make it reusable without a linear free scan. */
+static void shadow_invalidate(struct hadc_conntrack *ct, hadc_ct_shadow_ent_t *s)
+{
+    if (!s || !s->valid)
+        return;
+    shadow_unlink(ct, s);
+    s->valid = false;
+    s->timer_dirty = false;
+    if (ct->shadow_nfree < HADC_CT_SHADOW_MAX)
+        ct->shadow_free[ct->shadow_nfree++] = (uint32_t)(s - ct->shadow);
+}
+
+static hadc_ct_shadow_ent_t *shadow_get_slot(struct hadc_conntrack *ct, size_t idx)
+{
+    hadc_ct_shadow_ent_t *s = &ct->shadow[idx];
+    if (idx >= ct->n_shadow)
+        ct->n_shadow = idx + 1; /* reclaim a tail slot compacted by prune_shadow */
+    s->hnext = -1;
+    s->pending_del = false;
+    s->deleted_ms = 0;
+    return s;
+}
+
 static hadc_ct_shadow_ent_t *shadow_alloc_slot(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t *e)
 {
     (void)e;
-    for (size_t i = 0; i < ct->n_shadow; i++) {
-        if (!ct->shadow[i].valid) {
-            ct->shadow[i].hnext = -1;
-            ct->shadow[i].pending_del = false;
-            ct->shadow[i].deleted_ms = 0;
-            return &ct->shadow[i];
-        }
-    }
-    if (ct->n_shadow < HADC_CT_SHADOW_MAX) {
-        hadc_ct_shadow_ent_t *s = &ct->shadow[ct->n_shadow++];
-        s->hnext = -1;
-        s->pending_del = false;
-        s->deleted_ms = 0;
-        return s;
-    }
-    /* Evict the oldest entry not protected by the pending-delete grace. */
+    if (ct->shadow_nfree > 0)
+        return shadow_get_slot(ct, ct->shadow_free[--ct->shadow_nfree]);
+    if (ct->n_shadow < HADC_CT_SHADOW_MAX)
+        return shadow_get_slot(ct, ct->n_shadow++);
+
+    /* Full table: scanning a bounded rotating window keeps eviction O(1)
+     * amortized while still preferring old entries over recent ones. */
+    uint64_t now = (uint64_t)hadc_now_ms();
     size_t victim = SIZE_MAX;
     uint64_t oldest = UINT64_MAX;
-    uint64_t now = (uint64_t)hadc_now_ms();
-    for (size_t i = 0; i < ct->n_shadow; i++) {
+    for (size_t k = 0; k < 64; k++) {
+        size_t i = (ct->shadow_evict_cursor + k) % ct->n_shadow;
         const hadc_ct_shadow_ent_t *s = &ct->shadow[i];
         if (!s->valid) { victim = i; break; }
         if (s->pending_del && now - s->deleted_ms < HADC_CT_SHADOW_DEL_GRACE_MS)
             continue;
         if (s->updated_ms < oldest) { oldest = s->updated_ms; victim = i; }
     }
-    if (victim == SIZE_MAX) return NULL;
+    if (victim == SIZE_MAX) {
+        for (size_t i = 0; i < ct->n_shadow; i++) {
+            const hadc_ct_shadow_ent_t *s = &ct->shadow[i];
+            if (!s->valid) { victim = i; break; }
+            if (s->pending_del && now - s->deleted_ms < HADC_CT_SHADOW_DEL_GRACE_MS)
+                continue;
+            if (s->updated_ms < oldest) { oldest = s->updated_ms; victim = i; }
+        }
+    }
+    if (victim == SIZE_MAX)
+        return NULL;
     hadc_ct_shadow_ent_t *s = &ct->shadow[victim];
     if (s->valid) {
         shadow_unlink(ct, s);
         s->valid = false;
         ct->st.dropped_entries++;
     }
-    s->hnext = -1;
-    s->pending_del = false;
-    s->deleted_ms = 0;
-    return s;
+    ct->shadow_evict_cursor = (uint32_t)((victim + 1) % ct->n_shadow);
+    return shadow_get_slot(ct, victim);
 }
 
 static void shadow_mark_dirty(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t *e)
@@ -1225,18 +1392,13 @@ static int ctnl_send_apply(struct hadc_conntrack *ct, hadc_ct_apply_pending_t *a
 
 static hadc_ct_apply_pending_t *ctnl_alloc_apply(struct hadc_conntrack *ct)
 {
-    for (size_t i = 0; i < HADC_CT_APPLY_PENDING_MAX; i++)
-        if (!ct->apply_pending[i].in_use) return &ct->apply_pending[i];
-    return NULL;
-}
-
-static hadc_ct_apply_pending_t *ctnl_find_apply(struct hadc_conntrack *ct, uint32_t seq)
-{
-    if (seq == 0) return NULL;
-    for (size_t i = 0; i < HADC_CT_APPLY_PENDING_MAX; i++)
-        if (ct->apply_pending[i].in_use && ct->apply_pending[i].seq == seq)
-            return &ct->apply_pending[i];
-    return NULL;
+    if (ct->apply_nfree == 0)
+        return NULL;
+    uint32_t slot = ct->apply_free[--ct->apply_nfree];
+    hadc_ct_apply_pending_t *ap = &ct->apply_pending[slot];
+    memset(ap, 0, sizeof(*ap));
+    ap->seq_next = -1;
+    return ap;
 }
 
 static int ctnl_apply_entry(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t *e, bool is_del)
@@ -1262,17 +1424,17 @@ static int ctnl_apply_entry(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t 
         if (rc < 0) ct->st.dropped_entries++;
         return rc; /* untracked apply: no ACK/retry, but a successful send is not a drop */
     }
-    memset(ap, 0, sizeof(*ap));
     ap->in_use = true;
     ap->seq = ++ct->ctnl_apply_seq;
     ap->e = *e;
     ap->is_del = is_del;
     ap->create = !is_del; /* try create; on EEXIST resolve by replacing without CREATE */
     ap->retries = 0;
+    ct_apply_index_put(ct, ap);
     /* Arm an ACK timeout: a lost ACK must not pin the slot forever. */
-    ap->next_retry_ms = (uint64_t)hadc_now_ms() + HADC_CT_APPLY_ACK_MS;
+    apply_schedule(ct, ap, (uint64_t)hadc_now_ms() + HADC_CT_APPLY_ACK_MS);
     if (ctnl_send_apply(ct, ap) < 0) {
-        ap->in_use = false;
+        ctnl_release_apply(ct, ap);
         return -1;
     }
     return 0;
@@ -1281,22 +1443,23 @@ static int ctnl_apply_entry(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t 
 static void ctnl_apply_retry_tick(struct hadc_conntrack *ct, uint64_t now)
 {
     if (!ct || ct->ctnl_fd < 0) return;
-    for (size_t i = 0; i < HADC_CT_APPLY_PENDING_MAX; i++) {
-        hadc_ct_apply_pending_t *ap = &ct->apply_pending[i];
-        if (!ap->in_use) continue;
-        if (ap->next_retry_ms == 0 || now < ap->next_retry_ms) continue;
+    while (ct->apply_heap_n > 0 && ct->apply_heap[0].at <= now) {
+        hadc_ct_retry_ent_t ent = apply_heap_pop(ct);
+        hadc_ct_apply_pending_t *ap = &ct->apply_pending[ent.slot];
+        if (!ap->in_use || ap->seq != ent.seq || ap->next_retry_ms != ent.at)
+            continue; /* stale entry from an ACK that rescheduled or freed the slot */
         if (ap->retries >= HADC_CT_APPLY_MAX_RETRIES) {
-            ap->in_use = false;
+            ctnl_release_apply(ct, ap);
             ct->st.dropped_entries++;
             continue;
         }
         ap->next_retry_ms = 0;
         if (ctnl_send_apply(ct, ap) < 0) {
-            ap->in_use = false;
+            ctnl_release_apply(ct, ap);
             ct->st.dropped_entries++;
         } else {
             ap->retries++; /* counts resends; ACK handlers only schedule them */
-            ap->next_retry_ms = now + HADC_CT_APPLY_ACK_MS;
+            apply_schedule(ct, ap, now + HADC_CT_APPLY_ACK_MS);
         }
     }
 }
@@ -1317,9 +1480,7 @@ static void apply_shadow_all(struct hadc_conntrack *ct, bool include_pending_del
             continue;
         if (!s->pending_del && ct->max_entry_age_s > 0 &&
             now - s->updated_ms > (uint64_t)ct->max_entry_age_s * 1000) {
-            shadow_unlink(ct, s);
-            s->valid = false;
-            s->timer_dirty = false;
+            shadow_invalidate(ct, s);
             continue;
         }
         if (include_pending_del) {
@@ -1353,15 +1514,21 @@ static void prune_shadow(struct hadc_conntrack *ct, uint64_t now)
             /* Only drop the cached state. The kernel entry is left to its own
              * timeout or to a later authoritative snapshot: deleting it here
              * can kill a flow that is still live on this node. */
-            shadow_unlink(ct, s);
-            s->valid = false;
-            s->timer_dirty = false;
+            shadow_invalidate(ct, s);
             s->pending_del = false;
         }
     }
     /* compact invalid tail slots */
     while (ct->n_shadow > 0 && !ct->shadow[ct->n_shadow - 1].valid)
         ct->n_shadow--;
+    /* Prune is a once-per-second sweep: rebuild the free stack so compacted
+     * tail slots are retired and the lowest reusable slot is handed out first. */
+    ct->shadow_nfree = 0;
+    for (size_t i = HADC_CT_SHADOW_MAX; i > 0; i--) {
+        size_t idx = i - 1;
+        if (!ct->shadow[idx].valid)
+            ct->shadow_free[ct->shadow_nfree++] = (uint32_t)idx;
+    }
 }
 
 static void drain_ctnl(struct hadc_conntrack *ct)
@@ -1389,9 +1556,9 @@ static void drain_ctnl(struct hadc_conntrack *ct)
                 hadc_ct_apply_pending_t *ap = ctnl_find_apply(ct, eseq);
                 if (ap) {
                     if (e == 0) {
-                        ap->in_use = false;
+                        ctnl_release_apply(ct, ap);
                     } else if (ap->is_del && e == ENOENT) {
-                        ap->in_use = false; /* already gone */
+                        ctnl_release_apply(ct, ap); /* already gone */
                     } else if (!ap->is_del && ap->create &&
                                (e == EEXIST || e == EOPNOTSUPP)) {
                         /* The entry already exists: NLM_F_CREATE takes the
@@ -1400,16 +1567,17 @@ static void drain_ctnl(struct hadc_conntrack *ct)
                          * without NAT attrs) to refresh state/timeout only. */
                         ct_debug_entry(ct, e == EOPNOTSUPP ? "retry-nat" : "retry-exists", &ap->e);
                         ap->create = false;
-                        /* 0 means "no retry scheduled" to the retry tick. */
-                        ap->next_retry_ms = (uint64_t)hadc_now_ms();
+                        /* Retry immediately (now) without CREATE on the next
+                         * retry-tick pass: a future deadline would never be
+                         * due and a zero deadline would disable the retry. */
+                        apply_schedule(ct, ap, (uint64_t)hadc_now_ms());
                     } else if (!ap->is_del && e == ENOENT && ap->retries < HADC_CT_APPLY_MAX_RETRIES) {
                         /* missing during replace attempt, retry as create */
                         ap->create = true;
-                        ap->next_retry_ms = (uint64_t)hadc_now_ms() + 100;
+                        apply_schedule(ct, ap, (uint64_t)hadc_now_ms() + 100);
                     } else if ((e == EBUSY || e == EAGAIN) && ap->retries < HADC_CT_APPLY_MAX_RETRIES) {
-                        ap->next_retry_ms = (uint64_t)hadc_now_ms() + 200;
+                        apply_schedule(ct, ap, (uint64_t)hadc_now_ms() + 200);
                     } else {
-                        ap->in_use = false;
                         if (e != EEXIST && e != ENOENT && e != EBUSY) {
                             char desc[256];
                             ct_entry_log_tuple(desc, sizeof(desc), &ap->e);
@@ -1417,6 +1585,7 @@ static void drain_ctnl(struct hadc_conntrack *ct)
                                       ap->is_del ? "delete" : "upsert", e, desc);
                             ct->st.dropped_entries++;
                         }
+                        ctnl_release_apply(ct, ap);
                     }
                 } else {
                     if (e != 0) {
@@ -1482,7 +1651,7 @@ static void drain_ctnl(struct hadc_conntrack *ct)
                     master_queue_entry_all(ct, HADC_CT_MSG_DELETE, &e, NULL);
                     {
                         hadc_ct_shadow_ent_t *s = shadow_find(ct, &e);
-                        if (s) { shadow_unlink(ct, s); s->valid = false; s->timer_dirty = false; }
+                        if (s) shadow_invalidate(ct, s);
                     }
                     continue;
                 }
@@ -1491,7 +1660,7 @@ static void drain_ctnl(struct hadc_conntrack *ct)
                     master_queue_entry_all(ct, HADC_CT_MSG_DELETE, &e, NULL);
                     {
                         hadc_ct_shadow_ent_t *s = shadow_find(ct, &e);
-                        if (s) { shadow_unlink(ct, s); s->valid = false; s->timer_dirty = false; }
+                        if (s) shadow_invalidate(ct, s);
                     }
                     continue;
                 }
@@ -2105,9 +2274,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                 } else {
                     /* normal snapshot: master is authority, remove stale local/shadow state */
                     hadc_dbg("conntrack: master snapshot omits entry, removing stale slave state: %s", desc);
-                    shadow_unlink(ct, s);
-                    s->valid = false;
-                    s->timer_dirty = false;
+                    shadow_invalidate(ct, s);
                     if (ct->slave_apply_mode == HADC_CT_APPLY_IMMEDIATE) {
                         if (ct->ctnl_fd < 0) (void)ctnl_open(ct, ct->role == HADC_ROLE_MASTER);
                         (void)ctnl_apply_entry(ct, &s->e, true);
@@ -2159,8 +2326,10 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
         if (ct->role == HADC_ROLE_SLAVE) {
             bool ok = classify_non_local(ct, e, &reason) || !ct->non_local_only;
             if (ok || del) {
-                char desc[256];
-                ct_entry_log_tuple(desc, sizeof(desc), e);
+                char desc[256] = "";
+                /* desc only feeds a DEBUG message on this per-entry path. */
+                if (hadc_log_enabled(HADC_LOG_DEBUG))
+                    ct_entry_log_tuple(desc, sizeof(desc), e);
                 /* master-authoritative frames during a snapshot window arrive as
                  * SNAPSHOT_ENTRY or as replayed UPSERT/DELETE (dump rows are
                  * CT_NEW messages routed through the event buffer); count them all. */
@@ -2212,7 +2381,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                     (void)ctnl_apply_entry(ct, e, del);
                     if (del) {
                         hadc_ct_shadow_ent_t *s = shadow_find(ct, e);
-                        if (s) { shadow_unlink(ct, s); s->valid = false; s->timer_dirty = false; }
+                        if (s) shadow_invalidate(ct, s);
                     } else {
                         hadc_ct_shadow_ent_t *s = shadow_find(ct, e);
                         if (s) {
@@ -2250,7 +2419,23 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
 static void peer_rx(struct hadc_conntrack *ct, hadc_ct_peer_t *p)
 {
     for (;;) {
-        ssize_t r = read(p->fd, p->rxbuf + p->rxlen, sizeof(p->rxbuf) - p->rxlen);
+        /* Compress consumed prefix only when it is large enough to matter:
+         * shifting the whole buffer after every frame was O(n^2) per read. */
+        if (p->rxhead == p->rxlen) {
+            p->rxhead = p->rxlen = 0;
+        } else if (p->rxhead >= sizeof(p->rxbuf) / 2) {
+            size_t keep = p->rxlen - p->rxhead;
+            memmove(p->rxbuf, p->rxbuf + p->rxhead, keep);
+            p->rxhead = 0;
+            p->rxlen = keep;
+        }
+
+        size_t avail = sizeof(p->rxbuf) - p->rxlen;
+        if (avail == 0) { /* a single frame larger than the buffer */
+            close_peer(p);
+            return;
+        }
+        ssize_t r = read(p->fd, p->rxbuf + p->rxlen, avail);
         if (r < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
                 return;
@@ -2259,8 +2444,12 @@ static void peer_rx(struct hadc_conntrack *ct, hadc_ct_peer_t *p)
         }
         if (r == 0) { close_peer(p); return; }
         p->rxlen += (size_t)r;
-        while (p->rxlen >= sizeof(hadc_ct_hdr_t)) {
-            hadc_ct_hdr_t *h = (hadc_ct_hdr_t *)p->rxbuf;
+
+        for (;;) {
+            size_t pending = p->rxlen - p->rxhead;
+            if (pending < sizeof(hadc_ct_hdr_t))
+                break;
+            hadc_ct_hdr_t *h = (hadc_ct_hdr_t *)(p->rxbuf + p->rxhead);
             if (h->magic[0] != HADC_CT_MAGIC0 || h->magic[1] != HADC_CT_MAGIC1 ||
                 h->magic[2] != HADC_CT_MAGIC2 || h->magic[3] != HADC_CT_MAGIC3 || h->ver != HADC_CT_VER) {
                 close_peer(p);
@@ -2269,12 +2458,15 @@ static void peer_rx(struct hadc_conntrack *ct, hadc_ct_peer_t *p)
             uint32_t len = ntohl(h->len);
             if (len > HADC_CT_MAX_FRAME) { close_peer(p); return; }
             size_t total = sizeof(hadc_ct_hdr_t) + len;
-            if (p->rxlen < total)
-                break;
-            handle_frame(ct, p, h, p->rxbuf + sizeof(hadc_ct_hdr_t));
-            memmove(p->rxbuf, p->rxbuf + total, p->rxlen - total);
-            p->rxlen -= total;
+            if (pending < total)
+                break; /* wait for the rest of this frame */
+            handle_frame(ct, p, h, p->rxbuf + p->rxhead + sizeof(hadc_ct_hdr_t));
+            if (p->fd < 0)
+                return;
+            p->rxhead += total;
         }
+        if (p->rxhead == p->rxlen)
+            p->rxhead = p->rxlen = 0;
     }
 }
 
@@ -2299,6 +2491,7 @@ static void accept_peer(struct hadc_conntrack *ct)
         p->connected = true;
         p->accepted = true;
         p->rxlen = 0;
+        p->rxhead = 0;
         p->hello_sent = false;
         p->hello_ok = false;
         p->last_seen_ms = (uint64_t)hadc_now_ms();
@@ -2432,7 +2625,12 @@ static void *conntrack_thread_main(void *arg)
         }
         if (now - ct->last_addr_refresh_ms >= 10000)
             refresh_owned_addrs_locked(ct, ct->ctx);
-        prune_shadow(ct, now);
+        /* The poll loop runs at conntrack event rate, not at its timeout: gate
+         * the full shadow sweep so it runs once per second under load. */
+        if (now - ct->last_prune_ms >= 1000) {
+            prune_shadow(ct, now);
+            ct->last_prune_ms = now;
+        }
         ctnl_apply_retry_tick(ct, now);
 
         if (ct->enabled) {

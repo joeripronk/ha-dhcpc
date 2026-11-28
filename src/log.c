@@ -20,6 +20,11 @@ void hadc_log_set_level(hadc_log_level_t level)
     g_min_level = level;
 }
 
+bool hadc_log_enabled(hadc_log_level_t level)
+{
+    return level >= g_min_level;
+}
+
 void hadc_log(hadc_log_level_t level, const char *fmt, ...)
 {
     va_list ap, ap2;

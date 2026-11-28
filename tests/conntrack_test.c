@@ -9,6 +9,7 @@
 /* stub logging backend used by conntrack.c macros */
 void hadc_log(hadc_log_level_t level, const char *fmt, ...) { (void)level; (void)fmt; }
 void hadc_log_set_level(hadc_log_level_t level) { (void)level; }
+bool hadc_log_enabled(hadc_log_level_t level) { (void)level; return true; }
 long long hadc_now_ms(void) { return 0; }
 
 #include "../src/conntrack.c"
@@ -184,18 +185,20 @@ static void test_apply_pending_alloc_find(void) {
     memset(&ct, 0, sizeof(ct));
     ct.ctnl_fd = -1;
     ct.ctnl_apply_seq = 10;
+    ct_apply_reset(&ct);
     for (int i = 0; i < HADC_CT_APPLY_PENDING_MAX; i++) {
         hadc_ct_apply_pending_t *ap = ctnl_alloc_apply(&ct);
         TASSERT(ap != NULL, "alloc pending slot");
         ap->in_use = true;
         ap->seq = (uint32_t)(100 + i);
+        ct_apply_index_put(&ct, ap);
     }
     TASSERT(ctnl_alloc_apply(&ct) == NULL, "no slot when full");
     hadc_ct_apply_pending_t *f = ctnl_find_apply(&ct, 105);
     TASSERT(f != NULL && f->seq == 105, "find pending by seq");
     TASSERT(ctnl_find_apply(&ct, 9999) == NULL, "missing seq not found");
     TASSERT(ctnl_find_apply(&ct, 0) == NULL, "seq 0 not found");
-    f->in_use = false;
+    ctnl_release_apply(&ct, f);
     hadc_ct_apply_pending_t *r = ctnl_alloc_apply(&ct);
     TASSERT(r != NULL, "reuse freed slot");
 }

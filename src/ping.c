@@ -46,6 +46,7 @@ static uint64_t g_last_discover_ms;
 static uint32_t g_interval_ms = 10000;
 static uint32_t g_timeout_ms = 2000;
 static unsigned g_fail_threshold = 3;
+static pid_t g_cached_pid; /* getpid() never changes after daemon startup */
 
 /* The probe verdict drives the master default-route failover
  * (apply.master_backup_gateway), so a verdict change is acted on at once
@@ -93,6 +94,8 @@ static void validate_retained_lease(hadc_ctx_t *ctx)
 static void ping_ready(hadc_ctx_t *ctx, int fd)
 {
     uint8_t buf[1024];
+    bool do_reroute = false, do_validate = false;
+    char reroute_reason[32] = "";
 
     hadc_maint_lock(); /* ping globals are shared with the maintenance worker (tick) */
     /* The worker may have stopped the probe and closed/reused this fd after the
@@ -132,7 +135,8 @@ static void ping_ready(hadc_ctx_t *ctx, int fd)
                     g_unreachable = false;
                     g_unreachable_logged = false;
                     g_unreachable_since_ms = 0;
-                    reroute(ctx, "GWPING-FD-RESET");
+                    do_reroute = true;
+                    snprintf(reroute_reason, sizeof(reroute_reason), "GWPING-FD-RESET");
                 }
             }
             break;
@@ -160,7 +164,9 @@ static void ping_ready(hadc_ctx_t *ctx, int fd)
         uint32_t pid_net, seq;
         memcpy(&pid_net, payload + sizeof(g_token), sizeof(pid_net));
         memcpy(&seq, payload + sizeof(g_token) + 4, sizeof(seq));
-        if (pid_net != (uint32_t)getpid() || seq != g_seq || !g_awaiting)
+        if (!g_cached_pid)
+            g_cached_pid = getpid();
+        if (pid_net != (uint32_t)g_cached_pid || seq != g_seq || !g_awaiting)
             continue; /* stale or foreign reply */
         g_awaiting = false;
         g_failures = 0;
@@ -172,16 +178,24 @@ static void ping_ready(hadc_ctx_t *ctx, int fd)
             g_last_discover_ms = 0;
             hadc_info("gwping: gateway reachable again (rtt %llums)",
                       (long long)rtt);
-            reroute(ctx, "GWPING-OK");
+            do_reroute = true;
+            snprintf(reroute_reason, sizeof(reroute_reason), "GWPING-OK");
         } else if (!g_probe_logged) {
             g_probe_logged = true;
             hadc_info("gwping: gateway reachable (rtt %llums)", (long long)rtt);
         } else {
             hadc_dbg("gwping: gateway echo ok (rtt %llums)", (long long)rtt);
         }
-        validate_retained_lease(ctx);
+        do_validate = true;
     }
     hadc_maint_unlock();
+
+    /* Heavy work outside the maintenance lock: routing reconcile and persist
+     * writes would otherwise block every other maint-lock caller. */
+    if (do_reroute)
+        reroute(ctx, reroute_reason);
+    if (do_validate)
+        validate_retained_lease(ctx);
 }
 
 static void send_probe(const hadc_ctx_t *ctx, uint64_t now)
@@ -189,7 +203,9 @@ static void send_probe(const hadc_ctx_t *ctx, uint64_t now)
     uint8_t buf[sizeof(struct icmphdr) + GWPING_PAYLOAD];
     struct icmphdr *icmp = (struct icmphdr *)buf;
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_addr = ctx->lease.gateway };
-    uint32_t pid = (uint32_t)getpid(), seq = ++g_seq;
+    if (!g_cached_pid)
+        g_cached_pid = getpid();
+    uint32_t pid = (uint32_t)g_cached_pid, seq = ++g_seq;
 
     memset(buf, 0, sizeof(buf));
     icmp->type = ICMP_ECHO;
@@ -302,15 +318,16 @@ void hadc_gwping_stop(hadc_ctx_t *ctx)
     hadc_maint_unlock();
 }
 
-void hadc_gwping_tick(hadc_ctx_t *ctx)
+bool hadc_gwping_tick(hadc_ctx_t *ctx)
 {
+    bool verdict_changed = false;
     hadc_maint_lock(); /* serializes ping globals with the main loop (ping_ready); recursive */
     if (ctx->role != HADC_ROLE_MASTER) {
         ctx->gwping_start_after_ms = 0;
         if (g_fd >= 0)
             hadc_gwping_stop(ctx);
         hadc_maint_unlock();
-        return;
+        return verdict_changed;
     }
     if (g_fd < 0) {
         if (ctx->gwping_start_after_ms && (uint64_t)hadc_now_ms() >= ctx->gwping_start_after_ms) {
@@ -319,7 +336,7 @@ void hadc_gwping_tick(hadc_ctx_t *ctx)
             hadc_info("gwping: delayed probe start reached");
         }
         hadc_maint_unlock();
-        return;
+        return verdict_changed;
     }
     uint64_t now = (uint64_t)hadc_now_ms();
     if (g_awaiting && now - g_last_send_ms >= g_timeout_ms) {
@@ -331,10 +348,12 @@ void hadc_gwping_tick(hadc_ctx_t *ctx)
                 g_unreachable = true;
                 g_unreachable_logged = true;
                 g_unreachable_since_ms = now;
+                verdict_changed = true;
                 hadc_warn("gwping: gateway %s unreachable (%u consecutive probes without reply, timeout %ums); forcing DHCP renew",
                           hadc_ipv4_format((struct in_addr){ .s_addr = ctx->lease.gateway.s_addr }, gwbuf, sizeof(gwbuf)),
                           g_failures, g_timeout_ms);
-                reroute(ctx, "GWPING-FAIL");
+                /* The maintenance tick reconciles immediately afterwards; let
+                 * that single pass do the routing/executor work. */
                 hadc_dhcpcore_force_renew(ctx);
             } else {
                 g_unreachable = true;
@@ -358,6 +377,7 @@ void hadc_gwping_tick(hadc_ctx_t *ctx)
         now - g_last_send_ms >= g_interval_ms)
         send_probe(ctx, now);
     hadc_maint_unlock();
+    return verdict_changed;
 }
 
 bool hadc_gwping_unreachable(void)

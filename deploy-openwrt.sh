@@ -5,7 +5,7 @@
 #   apk-path         deploy this specific apk (implies --no-build)
 set -eu
 
-HOSTS="studeerkamer meterkast"   # slaves first, master last
+HOSTS="studeerkamer meterkast"   # cluster nodes; deploy order is derived from the detected master
 DRY_RUN=0
 BUILD=1
 APK=
@@ -48,12 +48,23 @@ fi
 echo "deploying $(basename "$APK")$dlabel"
 
 MASTER=$(cluster_find_master "$HOSTS" || true)
+# Restart slaves first and the master last: the master can change after the
+# host list was written, so keep this order derived from live cluster state.
+ORDERED_HOSTS=$HOSTS
+if [ -n "$MASTER" ]; then
+	SLAVES=
+	for h in $HOSTS; do
+		[ "$h" = "$MASTER" ] && continue
+		SLAVES="${SLAVES}${SLAVES:+ }$h"
+	done
+	ORDERED_HOSTS="${SLAVES}${SLAVES:+ }$MASTER"
+fi
 GRACEFUL=0
 if [ -n "$MASTER" ]; then
 	echo "master: $MASTER"
 		if [ "$DRY_RUN" -eq 1 ]; then
-			echo "dry-run: would enable graceful-restart on $MASTER, wait, deploy to: $HOSTS, then disable graceful-restart"
-			for h in $HOSTS; do
+			echo "dry-run: would enable graceful-restart on $MASTER, wait, deploy to: $ORDERED_HOSTS, then disable graceful-restart"
+			for h in $ORDERED_HOSTS; do
 				echo "dry-run: would scp $APK to root@$h:/tmp/ and run 'apk add --allow-untrusted --force /tmp/$(basename "$APK") && rm -f /etc/ha-dhcpc/valgrind.enabled && /etc/init.d/ha-dhcpc restart'"
 			done
 			exit 0
@@ -72,7 +83,7 @@ else
 fi
 
 FAILED_HOSTS=""
-for h in $HOSTS; do
+for h in $ORDERED_HOSTS; do
 	scp -q "$APK" "root@$h:/tmp/" || { echo "$h: scp failed" >&2; FAILED_HOSTS="$FAILED_HOSTS $h"; continue; }
 	# --force is required: apk skips same-version installs, so a rebuild of
 	# the same PKG_VERSION would otherwise leave the old binary in place.

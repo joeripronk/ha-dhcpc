@@ -170,7 +170,7 @@ int hadc_maint_post_fn(hadc_maint_fn_t fn, void *arg)
     else
         g_head = t;
     g_tail = t;
-    pthread_cond_broadcast(&g_qcond);
+    pthread_cond_signal(&g_qcond); /* single serialized worker */
     pthread_mutex_unlock(&g_qlock);
     return 0;
 }
@@ -185,10 +185,19 @@ static void tick_task(void *arg)
     pthread_mutex_unlock(&g_qlock);
 
     hadc_executor_audit_tick(ctx);
-    hadc_gwping_tick(ctx);
+    bool gwping_changed = hadc_gwping_tick(ctx);
     hadc_cluster_gateway_mac_refresh(ctx);
     hadc_cluster_graceful_keepalive(ctx);
-    hadc_routing_reconcile(ctx, "periodic");
+    /* A gateway verdict change already implies a needed routing update; run
+     * one reconcile with that reason instead of a second full pass. The
+     * executor apply is still required: the default path fallback is driven
+     * directly by the gateway verdict, not by a routing backup-gw change. */
+    hadc_routing_reconcile(ctx, gwping_changed ? "GWPING" : "periodic");
+    if (gwping_changed) {
+        hadc_desired_t desired;
+        hadc_executor_desired(ctx, &ctx->lease, &desired);
+        hadc_executor_apply(ctx, &desired, "GWPING");
+    }
 
     pthread_mutex_lock(&g_qlock);
     bool again = g_tick_again;

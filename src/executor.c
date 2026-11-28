@@ -46,6 +46,7 @@ static void monitor_ready(hadc_ctx_t *ctx, int fd);
 static void apply_slave_nft_block(const char *ifname, bool block, const char *reason);
 static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired,
     const hadc_desired_t *prev, const char *reason, bool setup_phase);
+static bool route_has_gateway(struct rtnl_route *r, const struct in_addr *gw);
 
 static struct nl_sock *g_sk;
 
@@ -73,6 +74,8 @@ static size_t g_n_manual;
 static uint64_t g_manual_added;
 static uint64_t g_manual_removed;
 
+static void nl_idx_invalidate_all(void);
+
 static void nl_cache_drop(struct nl_cache **c)
 {
     if (c && *c) {
@@ -84,6 +87,9 @@ static void nl_cache_drop(struct nl_cache **c)
 static int hadc_nl_alloc_caches(struct nl_sock *sk, struct nl_cache **lcache,
     struct nl_cache **acache, struct nl_cache **rcache, struct nl_cache **ncache)
 {
+    /* Fresh cache objects may reuse the address of a recently freed cache;
+     * invalidate the pointer-keyed lookup indexes before any new dump. */
+    nl_idx_invalidate_all();
     if (lcache && rtnl_link_alloc_cache(sk, AF_UNSPEC, lcache) < 0)
         goto fail;
     if (acache && rtnl_addr_alloc_cache(sk, acache) < 0)
@@ -99,6 +105,199 @@ fail:
     nl_cache_drop(acache);
     nl_cache_drop(lcache);
     return -1;
+}
+
+/* Lookup indexes over the freshly dumped netlink caches. Building one index
+ * per cache turns the many full-cache scans in verify/apply into O(1) bucket
+ * lookups. The indexes are keyed by cache pointer because every dump creates
+ * a new cache object; they are rebuilt lazily on the next lookup. */
+#define NL_IDX_HASH 1024
+#define NL_IDX_MASK (NL_IDX_HASH - 1)
+
+typedef struct { struct rtnl_link *link; int32_t next; } nl_link_idx_t;
+typedef struct {
+    struct rtnl_addr *addr;
+    uint32_t ip;
+    int ifindex;
+    int32_t next;
+} nl_addr_idx_t;
+typedef struct {
+    struct rtnl_route *route;
+    uint32_t net;
+    unsigned plen;
+    int32_t next;
+} nl_route_idx_t;
+
+typedef struct {
+    struct nl_cache *owner;
+    int32_t buckets[NL_IDX_HASH];
+    void *ents;
+    size_t n, cap, ent_size;
+    bool failed;
+} nl_lookup_idx_t;
+
+static nl_lookup_idx_t g_link_idx, g_addr_idx, g_route_idx;
+
+static void nl_idx_reset(nl_lookup_idx_t *idx, struct nl_cache *owner, size_t ent_size)
+{
+    memset(idx->buckets, 0xff, sizeof(idx->buckets));
+    free(idx->ents);
+    idx->ents = NULL;
+    idx->n = idx->cap = 0;
+    idx->ent_size = ent_size;
+    idx->failed = false;
+    idx->owner = owner;
+}
+
+static void *nl_idx_grow(nl_lookup_idx_t *idx)
+{
+    if (idx->n < idx->cap)
+        return (char *)idx->ents + idx->n * idx->ent_size;
+    size_t cap = idx->cap ? idx->cap * 2 : 64;
+    void *p = realloc(idx->ents, cap * idx->ent_size);
+    if (!p) {
+        idx->failed = true;
+        return NULL;
+    }
+    idx->ents = p;
+    idx->cap = cap;
+    return (char *)idx->ents + idx->n * idx->ent_size;
+}
+
+static uint32_t nl_name_hash(const char *name)
+{
+    uint32_t h = 2166136261u;
+    for (; *name; name++) {
+        h ^= (uint8_t)*name;
+        h *= 16777619u;
+    }
+    return h & NL_IDX_MASK;
+}
+
+static void nl_link_idx_cb(struct nl_object *obj, void *p)
+{
+    nl_lookup_idx_t *idx = p;
+    const char *name = rtnl_link_get_name((struct rtnl_link *)obj);
+    if (!name)
+        return;
+    nl_link_idx_t *e = nl_idx_grow(idx);
+    if (!e)
+        return;
+    e->link = (struct rtnl_link *)obj;
+    uint32_t b = nl_name_hash(name);
+    e->next = idx->buckets[b];
+    idx->buckets[b] = (int32_t)idx->n;
+    idx->n++;
+}
+
+static void nl_addr_idx_cb(struct nl_object *obj, void *p)
+{
+    nl_lookup_idx_t *idx = p;
+    struct rtnl_addr *a = (struct rtnl_addr *)obj;
+    struct nl_addr *local = rtnl_addr_get_local(a);
+    if (!local || nl_addr_get_family(local) != AF_INET || nl_addr_get_len(local) != 4)
+        return;
+    nl_addr_idx_t *e = nl_idx_grow(idx);
+    if (!e)
+        return;
+    e->addr = a;
+    e->ifindex = rtnl_addr_get_ifindex(a);
+    memcpy(&e->ip, nl_addr_get_binary_addr(local), 4);
+    uint32_t b = ((uint32_t)e->ifindex * 31u + e->ip) & NL_IDX_MASK;
+    e->next = idx->buckets[b];
+    idx->buckets[b] = (int32_t)idx->n;
+    idx->n++;
+}
+
+static void nl_route_idx_cb(struct nl_object *obj, void *p)
+{
+    nl_lookup_idx_t *idx = p;
+    struct rtnl_route *r = (struct rtnl_route *)obj;
+    struct nl_addr *dst = rtnl_route_get_dst(r);
+    if (rtnl_route_get_table(r) != RT_TABLE_MAIN ||
+        rtnl_route_get_type(r) != RTN_UNICAST ||
+        !dst || nl_addr_get_family(dst) != AF_INET || nl_addr_get_len(dst) != 4)
+        return;
+    nl_route_idx_t *e = nl_idx_grow(idx);
+    if (!e)
+        return;
+    e->route = r;
+    e->plen = nl_addr_get_prefixlen(dst);
+    if (e->plen > 32)
+        return;
+    uint32_t raw = 0;
+    memcpy(&raw, nl_addr_get_binary_addr(dst), 4);
+    e->net = ntohl(raw) & hadc_ipv4_prefix_mask_host(e->plen);
+    uint32_t b = (e->plen * 2654435761u ^ e->net) & NL_IDX_MASK;
+    e->next = idx->buckets[b];
+    idx->buckets[b] = (int32_t)idx->n;
+    idx->n++;
+}
+
+static void nl_idx_invalidate_all(void)
+{
+    nl_idx_reset(&g_link_idx, NULL, sizeof(nl_link_idx_t));
+    nl_idx_reset(&g_addr_idx, NULL, sizeof(nl_addr_idx_t));
+    nl_idx_reset(&g_route_idx, NULL, sizeof(nl_route_idx_t));
+}
+
+static bool nl_idx_ensure(nl_lookup_idx_t *idx, struct nl_cache *cache,
+    size_t ent_size, void (*cb)(struct nl_object *, void *))
+{
+    if (!cache)
+        return false;
+    if (idx->owner == cache && idx->ents && !idx->failed)
+        return true;
+    nl_idx_reset(idx, cache, ent_size);
+    nl_cache_foreach(cache, cb, idx);
+    return idx->ents != NULL && !idx->failed;
+}
+
+static struct rtnl_link *idx_link_by_name(struct nl_cache *cache, const char *name)
+{
+    if (!nl_idx_ensure(&g_link_idx, cache, sizeof(nl_link_idx_t), nl_link_idx_cb))
+        return rtnl_link_get_by_name(cache, name);
+    uint32_t b = nl_name_hash(name);
+    for (int32_t i = g_link_idx.buckets[b]; i >= 0; i = ((nl_link_idx_t *)g_link_idx.ents)[i].next) {
+        const nl_link_idx_t *e = &((nl_link_idx_t *)g_link_idx.ents)[i];
+        if (!strcmp(rtnl_link_get_name(e->link), name))
+            return rtnl_link_get(cache, rtnl_link_get_ifindex(e->link));
+    }
+    return NULL;
+}
+
+static struct rtnl_addr *idx_find_addr(struct nl_cache *cache, int ifindex,
+    const struct in_addr *ip, int plen, bool *ok)
+{
+    *ok = nl_idx_ensure(&g_addr_idx, cache, sizeof(nl_addr_idx_t), nl_addr_idx_cb);
+    if (!*ok)
+        return NULL;
+    uint32_t b = ((uint32_t)ifindex * 31u + ip->s_addr) & NL_IDX_MASK;
+    struct rtnl_addr *found = NULL;
+    for (int32_t i = g_addr_idx.buckets[b]; i >= 0; i = ((nl_addr_idx_t *)g_addr_idx.ents)[i].next) {
+        const nl_addr_idx_t *e = &((nl_addr_idx_t *)g_addr_idx.ents)[i];
+        if (e->ifindex == ifindex && e->ip == ip->s_addr &&
+            (plen < 0 || (int)rtnl_addr_get_prefixlen(e->addr) == plen))
+            found = e->addr; /* last match wins, matching addr_match_cb */
+    }
+    return found;
+}
+
+static size_t idx_route_bucket(struct nl_cache *cache, unsigned plen, uint32_t net,
+    struct rtnl_route **out, size_t max, bool *ok)
+{
+    *ok = nl_idx_ensure(&g_route_idx, cache, sizeof(nl_route_idx_t), nl_route_idx_cb);
+    if (!*ok)
+        return 0;
+    uint32_t b = (plen * 2654435761u ^ net) & NL_IDX_MASK;
+    size_t n = 0;
+    for (int32_t i = g_route_idx.buckets[b]; i >= 0 && n < max;
+         i = ((nl_route_idx_t *)g_route_idx.ents)[i].next) {
+        const nl_route_idx_t *e = &((nl_route_idx_t *)g_route_idx.ents)[i];
+        if (e->plen == plen && e->net == net)
+            out[n++] = e->route;
+    }
+    return n;
 }
 
 bool executor_action_is_fatal(int action_rc, bool action_is_fatal)
@@ -543,8 +742,11 @@ static void addr_match_cb(struct nl_object *obj, void *p)
 static struct rtnl_addr *find_addr(struct nl_cache *cache, int ifindex,
     const struct in_addr *ip, int plen)
 {
+    bool ok;
+    struct rtnl_addr *found = idx_find_addr(cache, ifindex, ip, plen, &ok);
+    if (ok)
+        return found;
     struct addr_match m = { ifindex, ip, plen, NULL };
-
     nl_cache_foreach(cache, addr_match_cb, &m);
     return m.found;
 }
@@ -581,7 +783,7 @@ static void apply_cluster_addrs(hadc_ctx_t *ctx, struct nl_cache *lcache,
 
     for (size_t i = 0; i < d->n_cluster_ifaces; i++) {
         const hadc_cluster_if_t *ci = &d->cluster_ifaces[i];
-        struct rtnl_link *link = rtnl_link_get_by_name(lcache, ci->interface);
+        struct rtnl_link *link = idx_link_by_name(lcache,ci->interface);
         int ifindex;
 
         if (!link) {
@@ -643,7 +845,7 @@ static void apply_cluster_addrs(hadc_ctx_t *ctx, struct nl_cache *lcache,
     if (prev && !graceful) {
         for (size_t i = 0; i < prev->n_cluster_ifaces; i++) {
             const hadc_cluster_if_t *ci = &prev->cluster_ifaces[i];
-            struct rtnl_link *link = rtnl_link_get_by_name(lcache, ci->interface);
+            struct rtnl_link *link = idx_link_by_name(lcache,ci->interface);
             if (!link)
                 continue;
             for (size_t j = 0; j < ci->n_addrs; j++) {
@@ -745,30 +947,19 @@ static void host_route_match_cb(struct nl_object *obj, void *p)
     }
 }
 
-static struct rtnl_route *find_default(struct nl_cache *cache, const struct in_addr *gw)
-{
-    struct host_match m;
-    memset(&m, 0, sizeof(m));
-    m.gw = gw;
-    nl_cache_foreach(cache, host_route_match_cb, &m);
-    return m.found;
-}
-
-static struct rtnl_route *find_host_route(struct nl_cache *cache, const struct in_addr *dst,
-    const struct in_addr *gw)
-{
-    struct host_match m;
-    memset(&m, 0, sizeof(m));
-    m.dst = dst;
-    m.gw = gw;
-    m.want_plen = 32;
-    nl_cache_foreach(cache, host_route_match_cb, &m);
-    return m.found;
-}
-
-static struct rtnl_route *find_prefix_route(struct nl_cache *cache, const struct in_addr *dst,
+static struct rtnl_route *find_route(struct nl_cache *cache, const struct in_addr *dst,
     unsigned plen, const struct in_addr *gw)
 {
+    uint32_t net = dst ? (ntohl(dst->s_addr) & hadc_ipv4_prefix_mask_host(plen)) : 0;
+    struct rtnl_route *routes[64];
+    bool ok;
+    size_t n = idx_route_bucket(cache, plen, net, routes, 64, &ok);
+    if (ok) {
+        for (size_t i = 0; i < n; i++)
+            if (route_has_gateway(routes[i], gw))
+                return routes[i];
+        return NULL;
+    }
     struct host_match m;
     memset(&m, 0, sizeof(m));
     m.dst = dst;
@@ -776,6 +967,23 @@ static struct rtnl_route *find_prefix_route(struct nl_cache *cache, const struct
     m.want_plen = plen;
     nl_cache_foreach(cache, host_route_match_cb, &m);
     return m.found;
+}
+
+static struct rtnl_route *find_default(struct nl_cache *cache, const struct in_addr *gw)
+{
+    return find_route(cache, NULL, 0, gw);
+}
+
+static struct rtnl_route *find_host_route(struct nl_cache *cache, const struct in_addr *dst,
+    const struct in_addr *gw)
+{
+    return find_route(cache, dst, 32, gw);
+}
+
+static struct rtnl_route *find_prefix_route(struct nl_cache *cache, const struct in_addr *dst,
+    unsigned plen, const struct in_addr *gw)
+{
+    return find_route(cache, dst, plen, gw);
 }
 
 /* All live routes for a prefix, regardless of gateway (cleanup of stale
@@ -813,12 +1021,22 @@ static void prefix_collect_cb(struct nl_object *obj, void *p)
 static size_t collect_prefix_routes(struct nl_cache *cache, const struct in_addr *dst,
     unsigned plen, struct rtnl_route *out[], size_t max)
 {
+    uint32_t net = ntohl(dst->s_addr) & hadc_ipv4_prefix_mask_host(plen);
+    struct rtnl_route *routes[64];
+    bool ok;
+    size_t n = idx_route_bucket(cache, plen, net, routes, 64, &ok);
+    if (ok) {
+        n = n < max ? n : max;
+        for (size_t i = 0; i < n; i++)
+            out[i] = routes[i];
+        return n;
+    }
     struct prefix_collect c;
     memset(&c, 0, sizeof(c));
     c.dst = *dst;
     c.plen = plen;
     nl_cache_foreach(cache, prefix_collect_cb, &c);
-    size_t n = c.n < max ? c.n : max;
+    n = c.n < max ? c.n : max;
     for (size_t i = 0; i < n; i++)
         out[i] = c.out[i];
     return n;
@@ -1372,7 +1590,7 @@ int hadc_executor_observe_gw_mac(hadc_ctx_t *ctx, uint8_t mac[HADC_MAC_LEN])
         hadc_dbg("executor: neighbor observation: netlink cache dump failed");
         goto out;
     }
-    link = rtnl_link_get_by_name(lcache, ctx->conf.interface);
+    link = idx_link_by_name(lcache,ctx->conf.interface);
     if (!link) {
         hadc_dbg("executor: neighbor observation: interface %s not found",
             ctx->conf.interface);
@@ -1412,7 +1630,7 @@ out:
 
 static bool vip_neigh_collectable_ifindex(struct nl_cache *lcache, const char *ifname, int *out_ifindex)
 {
-    struct rtnl_link *link = rtnl_link_get_by_name(lcache, ifname);
+    struct rtnl_link *link = idx_link_by_name(lcache,ifname);
     if (!link)
         return false;
     *out_ifindex = rtnl_link_get_ifindex(link);
@@ -1546,7 +1764,7 @@ static void hadc_executor_apply_vip_neighs(hadc_ctx_t *ctx, const hadc_desired_t
             if (!strcmp(desired->cluster_ifaces[j].interface, vn->ifname)) { want_if = true; break; }
         if (!want_if)
             continue;
-        struct rtnl_link *link = rtnl_link_get_by_name(lcache, vn->ifname);
+        struct rtnl_link *link = idx_link_by_name(lcache,vn->ifname);
         if (!link)
             continue;
         int ifindex = rtnl_link_get_ifindex(link);
@@ -1756,11 +1974,15 @@ static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d,
 
     if (!g_sk)
         return -1;
-    if (hadc_nl_alloc_caches(g_sk, &lcache, &acache, &rcache, &ncache) < 0) {
+    /* The neighbor table is usually the largest dump; only fetch it when the
+     * gateway-MAC binding is actually part of the desired state. */
+    bool need_ncache = d && d->add_routes && d->gw_mac_valid && d->gateway.s_addr;
+    if (hadc_nl_alloc_caches(g_sk, &lcache, &acache, &rcache,
+                             need_ncache ? &ncache : NULL) < 0) {
         hadc_dbg("executor: drift verify: netlink cache dump failed");
         return -1;
     }
-    link = rtnl_link_get_by_name(lcache, d->interface);
+    link = idx_link_by_name(lcache,d->interface);
     if (!link) {
         hadc_dbg("executor: drift verify: interface %s not found", d->interface);
         drift = -1;
@@ -1992,12 +2214,19 @@ static void monitor_ready(hadc_ctx_t *ctx, int fd)
     char buf[4096];
     bool got = false;
 
-    hadc_maint_lock();
-    while (recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {
-        g_mon_pending = true;
-        got = true;
+    /* Drain off-lock: a multicast burst must not block apply/audit callers
+     * that need the maintenance mutex. */
+    for (;;) {
+        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n > 0) { got = true; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
     }
-    if (got && ctx && ctx->conf.cluster.neighbor_sync &&
+    if (!got)
+        return;
+    hadc_maint_lock();
+    g_mon_pending = true;
+    if (ctx && ctx->conf.cluster.neighbor_sync &&
         (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING))
         g_vip_neigh_pending = true;
     hadc_maint_unlock();
@@ -2102,7 +2331,7 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
             fatal = -1;
         goto out;
     }
-    link = rtnl_link_get_by_name(lcache, desired->interface);
+    link = idx_link_by_name(lcache,desired->interface);
     if (!link) {
         hadc_warn("executor: interface %s not found", desired->interface);
         if (executor_action_is_fatal(-1, true))
@@ -2992,7 +3221,7 @@ int hadc_executor_link_up(const char *ifname)
         hadc_maint_unlock();
         return -1;
     }
-    link = rtnl_link_get_by_name(lcache, ifname);
+    link = idx_link_by_name(lcache,ifname);
     if (!link) {
         hadc_warn("executor: interface %s not found", ifname);
         nl_cache_drop(&lcache);

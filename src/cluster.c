@@ -59,6 +59,10 @@ static uint64_t g_cluster_start_ms;
 static uint64_t g_no_elect_until_ms; /* manual demote cooldown */
 static uint64_t g_handoff_until_ms;  /* authoritative handoff: suppress preempt/election, not failover */
 static struct sockaddr_in g_bound; /* what udp_fd is bound to (rebind check) */
+/* Stable duplicate for the heartbeat thread: replaced only on rebind, so the
+ * hot tick needs no fcntl/close pair. Guarded by hb_lock. */
+static int g_hb_fd = -1;
+static uint64_t g_fd_gen; /* incremented on every rebind */
 
 static void propagate_role(hadc_ctx_t *ctx);
 static bool beats(const hadc_member_t *a, const char *b_id, int b_prio);
@@ -67,6 +71,7 @@ int cluster_startup_claim(hadc_ctx_t *ctx, char *out, size_t outsz);
 static bool master_is_alive(hadc_ctx_t *ctx, const char *id);
 static void age_peers(hadc_ctx_t *ctx);
 static int send_json(hadc_ctx_t *ctx, const struct sockaddr_in *to, json_t *msg);
+static void send_json_all(hadc_ctx_t *ctx, json_t *msg, const char *what);
 static void log_refusal_once(hadc_log_level_t level, const char *msg);
 static bool quorum_closure_ok(const hadc_ctx_t *ctx);
 
@@ -176,26 +181,17 @@ void hadc_cluster_broadcast_graceful(hadc_ctx_t *ctx)
     HB_UNLOCK(ctx);
     if (fd < 0)
         return;
-    for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        const hadc_member_t *m = &ctx->conf.members[i];
-        if (!strcmp(m->id, ctx->conf.self))
-            continue;
-        json_t *msg = json_pack("{s:s, s:s, s:s, s:I, s:I}", "type", HADC_MSG_GRACEFUL,
-                                "origin", ctx->conf.self, "master_id",
-                                 ctx->conf.designated_master, "lease_version",
-                                 (json_int_t)lease_version, "graceful_restart_until_ms",
-                                 (json_int_t)until);
-        if (!msg)
-            continue;
-        json_object_set_new(msg, "conf_sha256", json_string(ctx->conf.sha256));
-        json_object_set_new(msg, "ts_ms", json_integer((json_int_t)hadc_realtime_ms()));
-        json_object_set_new(msg, "role", json_string(hadc_role_name(role)));
-        struct sockaddr_in to = { .sin_family = AF_INET,
-                                  .sin_port = htons(ctx->conf.cluster.port),
-                                  .sin_addr = m->sync_address };
-        if (send_json(ctx, &to, msg) != 0)
-            hadc_warn("cluster: graceful_restart send to %s failed", m->id);
-    }
+    json_t *msg = json_pack("{s:s, s:s, s:s, s:I, s:I}", "type", HADC_MSG_GRACEFUL,
+                            "origin", ctx->conf.self, "master_id",
+                            ctx->conf.designated_master, "lease_version",
+                            (json_int_t)lease_version, "graceful_restart_until_ms",
+                            (json_int_t)until);
+    if (!msg)
+        return;
+    json_object_set_new(msg, "conf_sha256", json_string(ctx->conf.sha256));
+    json_object_set_new(msg, "ts_ms", json_integer((json_int_t)hadc_realtime_ms()));
+    json_object_set_new(msg, "role", json_string(hadc_role_name(role)));
+    send_json_all(ctx, msg, "graceful_restart");
 }
 
 static void graceful_adopt(hadc_ctx_t *ctx, uint64_t until_ms, const char *from)
@@ -409,8 +405,33 @@ static int send_json(hadc_ctx_t *ctx, const struct sockaddr_in *to, json_t *msg)
     return r < 0 ? -1 : 0;
 }
 
+/* Fan out one identical message: serialize once, then only sendto() per
+ * member. Avoids N json_pack/json_dumps/free cycles and N maintenance-lock
+ * acquisitions from build_msg()/vip_neighs_json(). */
+static void send_json_all(hadc_ctx_t *ctx, json_t *msg, const char *what)
+{
+    if (!msg)
+        return;
+    char *txt = json_dumps(msg, JSON_PRESERVE_ORDER | JSON_COMPACT);
+    json_decref(msg);
+    if (!txt)
+        return;
+    size_t len = strlen(txt);
+    for (size_t i = 0; i < ctx->conf.n_members; i++) {
+        const hadc_member_t *m = &ctx->conf.members[i];
+        if (!strcmp(m->id, ctx->conf.self))
+            continue;
+        struct sockaddr_in to = { .sin_family = AF_INET,
+                                  .sin_port = htons(ctx->conf.cluster.port),
+                                  .sin_addr = m->sync_address };
+        if (sendto(ctx->udp_fd, txt, len, 0, (const struct sockaddr *)&to, sizeof(to)) < 0)
+            hadc_warn("cluster: %s send to %s failed", what, m->id);
+    }
+    free(txt);
+}
+
 static int send_bytes(hadc_ctx_t *ctx, const struct sockaddr_in *to, const uint8_t *buf,
-                      size_t len)
+                       size_t len)
 {
     if (ctx->udp_fd < 0)
         return -1;
@@ -426,7 +447,17 @@ static int udp_fd_swap(hadc_ctx_t *ctx, int new_fd)
 
     HB_LOCK(ctx);
     old = ctx->udp_fd;
+    if (g_hb_fd >= 0) {
+        close(g_hb_fd);
+        g_hb_fd = -1;
+    }
     ctx->udp_fd = new_fd;
+    if (new_fd >= 0) {
+        g_hb_fd = fcntl(new_fd, F_DUPFD_CLOEXEC, 0);
+        if (g_hb_fd < 0)
+            hadc_warn("cluster: heartbeat fd dup failed: %s", strerror(errno));
+    }
+    g_fd_gen++;
     HB_UNLOCK(ctx);
     return old;
 }
@@ -435,14 +466,15 @@ static void send_heartbeats_now(hadc_ctx_t *ctx)
 {
     if (ctx->udp_fd < 0)
         return;
+    uint8_t hb[32];
+    size_t hlen = build_bin_heartbeat(ctx, hb);
+    uint16_t port = htons(ctx->conf.cluster.port);
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         const hadc_member_t *m = &ctx->conf.members[i];
-        uint8_t hb[32];
         if (!strcmp(m->id, ctx->conf.self))
             continue;
-        size_t hlen = build_bin_heartbeat(ctx, hb);
         struct sockaddr_in to = { .sin_family = AF_INET,
-                                   .sin_port = htons(ctx->conf.cluster.port),
+                                   .sin_port = port,
                                    .sin_addr = m->sync_address };
         if (send_bytes(ctx, &to, hb, hlen) != 0)
             hadc_warn("cluster: send heartbeat to %s failed", m->id);
@@ -463,6 +495,8 @@ static void *hb_thread_main(void *arg)
 {
     hadc_ctx_t *ctx = arg;
     uint64_t last_send_ms = 0;
+    int send_fd = -1;      /* private dup, owned solely by this thread */
+    uint64_t send_fd_gen = UINT64_MAX;
 
     for (;;) {
         struct {
@@ -500,14 +534,18 @@ static void *hb_thread_main(void *arg)
         snprintf(snap.self_id, sizeof(snap.self_id), "%s", ctx->conf.self);
         for (size_t i = 0; i < HADC_MEMBERS_MAX; i++)
             snap.peer_alive[i] = ctx->peers[i].alive ? 1 : 0;
-        /* Own a stable duplicate of the transport fd: a concurrent rebind
-         * closes ctx->udp_fd, and the bare integer could otherwise be reused
-         * by another subsystem before our sendto(). */
-        snap.udp_fd = ctx->udp_fd >= 0 ? fcntl(ctx->udp_fd, F_DUPFD_CLOEXEC, 0) : -1;
+        /* Refresh our private duplicate only when a rebind changed g_hb_fd.
+         * The fd number stays stable for the whole send loop, so a concurrent
+         * rebind can never reuse it under an in-flight sendto(). */
+        if (send_fd_gen != g_fd_gen) {
+            if (send_fd >= 0)
+                close(send_fd);
+            send_fd = g_hb_fd >= 0 ? fcntl(g_hb_fd, F_DUPFD_CLOEXEC, 0) : -1;
+            send_fd_gen = g_fd_gen;
+        }
+        snap.udp_fd = send_fd;
         HB_UNLOCK(ctx);
         if (snap.cadence_ms == 0) { /* hot-reload can zero the cadence: idle ticks */
-            if (snap.udp_fd >= 0)
-                close(snap.udp_fd);
             last_send_ms = (uint64_t)hadc_now_ms();
             continue;
         }
@@ -534,20 +572,19 @@ static void *hb_thread_main(void *arg)
          * a realtime step (NTP/date) would underflow the uint64_t delta and
          * demote a healthy master. The wire timestamp below stays realtime. */
         uint64_t now_ms = (uint64_t)hadc_now_ms();
+        uint16_t port_net = htons(snap.port);
         for (uint8_t i = 0; i < snap.n_members; i++) {
             const hadc_member_t *m = &snap.members[i];
             if (!strcmp(m->id, snap.self_id))
                 continue;
             struct sockaddr_in to = { .sin_family = AF_INET,
-                                      .sin_port = htons(snap.port),
+                                      .sin_port = port_net,
                                       .sin_addr = m->sync_address };
             if (snap.udp_fd >= 0 &&
                 sendto(snap.udp_fd, hb, hlen, 0, (const struct sockaddr *)&to, sizeof(to)) < 0)
                 hadc_warn("cluster: send heartbeat to %s failed", m->id);
         }
 
-        if (snap.udp_fd >= 0)
-            close(snap.udp_fd);
         if (snap.gap_ms == 0) { /* watchdog off */
             last_send_ms = now_ms;
             continue;
@@ -978,7 +1015,7 @@ static void slave_adopt_and_ack(hadc_ctx_t *ctx, const hadc_msg_t *msg, json_t *
 
 static void udp_ready(hadc_ctx_t *ctx, int fd)
 {
-    char buf[65536]; /* one datagram carries a whole shared document (cap 16 KiB) */
+    char buf[HADC_CONF_MAX_BYTES + 4096]; /* shared document cap + headroom */
     struct sockaddr_in from = {0};
     socklen_t fromlen = sizeof(from);
     ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &fromlen);
@@ -1007,7 +1044,7 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
         load_msg_fields(ctx, m, &msg);
     }
     int first_seen = peer_entry(ctx, msg.origin) == NULL;
-    peer_touch(ctx, msg.origin);
+    peer_touch(ctx, msg.origin); /* creates the peer on the first message */
     hadc_peer_t *p = peer_entry(ctx, msg.origin);
 
     /* timestamps: every message carries the sender's CLOCK_REALTIME ms; keep
@@ -1275,6 +1312,7 @@ int hadc_cluster_init(hadc_ctx_t *ctx)
     g_cluster_start_ms = (uint64_t)hadc_now_ms();
 
     ctx->udp_fd = -1;
+    g_hb_fd = -1;
     memset(&g_bound, 0, sizeof(g_bound));
     if (ctx->conf.n_members == 0) {
         hadc_info("cluster: standalone mode (no members configured); heartbeat transport disabled");
@@ -1313,6 +1351,9 @@ int hadc_cluster_init(hadc_ctx_t *ctx)
         return -1;
     }
     g_bound = addr;
+    g_hb_fd = fcntl(ctx->udp_fd, F_DUPFD_CLOEXEC, 0);
+    if (g_hb_fd < 0)
+        hadc_warn("cluster: heartbeat fd dup failed: %s", strerror(errno));
     {
         char abuf[INET_ADDRSTRLEN];
         hadc_info("cluster: transport bound to %s:%u for node %s (v1 unauthenticated trusted LAN)",
@@ -1795,20 +1836,12 @@ static void propagate_role(hadc_ctx_t *ctx)
 {
     if (ctx->udp_fd < 0)
         return;
-    for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        if (!strcmp(ctx->conf.members[i].id, ctx->conf.self))
-            continue;
-        json_t *m = json_pack("{s:s, s:s, s:s, s:I, s:s, s:I}", "type", HADC_MSG_ROLE_CHANGE, "origin",
-                              ctx->conf.self, "master_id", ctx->conf.designated_master,
-                              "lease_version", (json_int_t)ctx->lease.version, "new_master",
-                              ctx->conf.designated_master, "graceful_restart_until_ms",
-                              (json_int_t)ctx->graceful_restart_until_ms);
-        struct sockaddr_in to = { .sin_family = AF_INET,
-                                  .sin_port = htons(ctx->conf.cluster.port),
-                                  .sin_addr = ctx->conf.members[i].sync_address };
-        if (m && send_json(ctx, &to, m) != 0)
-            hadc_warn("cluster: role_change send to %s failed", ctx->conf.members[i].id);
-    }
+    json_t *m = json_pack("{s:s, s:s, s:s, s:I, s:s, s:I}", "type", HADC_MSG_ROLE_CHANGE, "origin",
+                          ctx->conf.self, "master_id", ctx->conf.designated_master,
+                          "lease_version", (json_int_t)ctx->lease.version, "new_master",
+                          ctx->conf.designated_master, "graceful_restart_until_ms",
+                          (json_int_t)ctx->graceful_restart_until_ms);
+    send_json_all(ctx, m, "role_change");
 }
 
 int hadc_cluster_startup_gate(hadc_ctx_t *ctx)
@@ -2037,16 +2070,11 @@ int hadc_cluster_push_state(hadc_ctx_t *ctx, const hadc_lease_t *lease)
 {
     if (ctx->udp_fd < 0 || (ctx->role != HADC_ROLE_MASTER && ctx->role != HADC_ROLE_PROMOTING))
         return 0;
-    for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        const hadc_member_t *m = &ctx->conf.members[i];
-        if (!strcmp(m->id, ctx->conf.self))
-            continue;
-        /* Lease timers are absolute UTC anchors; push the full lease state. */
-        json_t *msg = build_msg(ctx, HADC_MSG_STATE_PUSH, 1);
-        if (msg && send_to_member(ctx, m, msg) == 0)
-            hadc_info("sync: state_push v%llu sent to %s",
-                      (unsigned long long)lease->version, m->id);
-    }
+    /* Lease timers are absolute UTC anchors; push the full lease state. Build
+     * and serialize once for all members (the message has no per-peer fields). */
+    json_t *msg = build_msg(ctx, HADC_MSG_STATE_PUSH, 1);
+    send_json_all(ctx, msg, "state_push"); /* takes ownership of msg */
+    hadc_dbg("sync: state_push v%llu sent to peers", (unsigned long long)lease->version);
     return 0;
 }
 
@@ -2120,7 +2148,7 @@ static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
         int pr = poll(&pfd, 1, timeout_ms);
         if (pr <= 0)
             break;
-        char buf[65536];
+        char buf[HADC_CONF_MAX_BYTES + 4096];
         struct sockaddr_in from;
         socklen_t fromlen = sizeof(from);
         ssize_t n = recvfrom(ctx->udp_fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from,

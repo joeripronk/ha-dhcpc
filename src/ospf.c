@@ -51,6 +51,7 @@
 #define OSPF_MAX_IFACES HADC_CLUSTER_IF_MAX
 #define OSPF_MAX_NEIGHBORS 64
 #define OSPF_MAX_LSAS 128
+#define OSPF_LSA_HASH_SIZE 256 /* power of two, >= 2 * OSPF_MAX_LSAS */
 #define OSPF_MTU 1500
 #define OSPF_MAX_LSRX 64
 #define OSPF_MAX_LSREQ 64
@@ -159,6 +160,17 @@ typedef struct {
     ospf_neighbor_t nbrs[OSPF_MAX_NEIGHBORS];
     ospf_lsa_t lsdb[OSPF_MAX_LSAS];
     size_t n_lsas;
+    /* Topology generation: bumped on every LSDB, neighbor or fabric change.
+     * The find_lsa index and the SPF next-hop cache are rebuilt lazily from it. */
+    uint64_t topo_gen;
+    uint64_t lsa_index_gen;
+    uint64_t spf_gen;
+    uint32_t lsa_index[OSPF_LSA_HASH_SIZE]; /* slot + 1, 0 = empty */
+    struct {
+        uint32_t rid; /* host order */
+        struct in_addr nh;
+    } spf_cache[OSPF_MAX_LSAS + OSPF_MAX_NEIGHBORS + 1];
+    size_t spf_ncache;
     uint32_t lsa_seq;
     time_t last_hello_sent;
     time_t last_self_orig;
@@ -186,6 +198,13 @@ static ospf_state_t g_ospf;
 #define OSPF_UNLOCK() pthread_mutex_unlock(&g_ospf.lock)
 
 #define OSPF_TICK_MS 1000 /* poll timeout == the tick cadence the main loop used */
+
+/* All bumps are made under g_ospf.lock; the public generation accessor may be
+ * called from other threads without it, so use an atomic RMW/read pair. */
+static void ospf_topo_bump(void)
+{
+    __atomic_fetch_add(&g_ospf.topo_gen, 1, __ATOMIC_RELAXED);
+}
 
 /* Fletcher checksum for OSPF LSAs (RFC 2328, excluding age field). Sums run
  * over the whole LSA with the checksum field (offsets 16-17 in this
@@ -249,6 +268,9 @@ static size_t flush_lsas_maxage_adv(uint32_t adv_net);
 
 static void refresh_ifaces(const hadc_ctx_t *ctx)
 {
+    /* The local fabric can change here (addresses, mask, up state); cached
+     * SPF results and cached LSA indexes depend on it. */
+    ospf_topo_bump();
     struct ifaddrs *ifas = NULL, *ifa;
     ospf_if_t prev[OSPF_MAX_IFACES];
     size_t n_prev = g_ospf.n_ifaces;
@@ -328,6 +350,8 @@ static int join_multicast(int fd, unsigned ifindex)
 int hadc_ospf_init(hadc_ctx_t *ctx)
 {
     memset(&g_ospf, 0, sizeof(g_ospf));
+    g_ospf.lsa_index_gen = UINT64_MAX;
+    g_ospf.spf_gen = UINT64_MAX;
     g_ospf.fd = -1;
     g_ospf.ctx = ctx;
     g_ospf.enabled = ctx->conf.routing.enabled;
@@ -415,6 +439,7 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
             ls->self = true;
             ls->valid = true;
             g_ospf.n_lsas++;
+            ospf_topo_bump();
         }
     }
     g_ospf.pipe[0] = g_ospf.pipe[1] = -1;
@@ -642,9 +667,9 @@ static void send_allspfrouters(const uint8_t *pkt, size_t len)
 }
 
 /* Effective LSA age now (stored age at last refresh + time since). */
-static uint32_t lsa_effective_age(const ospf_lsa_t *e)
+static uint32_t lsa_effective_age(const ospf_lsa_t *e, time_t now)
 {
-    return (uint32_t)ntohs(e->hdr.age) + (uint32_t)(time(NULL) - e->originated);
+    return (uint32_t)ntohs(e->hdr.age) + (uint32_t)(now - e->originated);
 }
 
 static bool lsa_same(const ospf_lsa_hdr_t *a, const ospf_lsa_hdr_t *b)
@@ -667,11 +692,46 @@ static bool lsa_more_recent(const ospf_lsa_hdr_t *a, const ospf_lsa_hdr_t *b)
     return false;
 }
 
+static uint32_t lsa_hash_key(const ospf_lsa_hdr_t *h)
+{
+    uint32_t x = (uint32_t)h->type;
+    x ^= h->id;
+    x ^= h->adv_router;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x & (OSPF_LSA_HASH_SIZE - 1);
+}
+
+/* Rebuilt only when the topology generation changes. LSDB mutations use
+ * swap-removal, so keeping a persistent index would need re-keying at every
+ * removal; rebuilding <=128 entries is cheaper and always exact. */
+static void lsa_index_rebuild_locked(void)
+{
+    memset(g_ospf.lsa_index, 0, sizeof(g_ospf.lsa_index));
+    for (size_t i = 0; i < g_ospf.n_lsas; i++) {
+        if (!g_ospf.lsdb[i].valid)
+            continue;
+        uint32_t slot = lsa_hash_key(&g_ospf.lsdb[i].hdr);
+        while (g_ospf.lsa_index[slot])
+            slot = (slot + 1) & (OSPF_LSA_HASH_SIZE - 1);
+        g_ospf.lsa_index[slot] = (uint32_t)i + 1;
+    }
+    g_ospf.lsa_index_gen = g_ospf.topo_gen;
+}
+
 static ospf_lsa_t *find_lsa(const ospf_lsa_hdr_t *h)
 {
-    for (size_t i = 0; i < g_ospf.n_lsas; i++) {
-        if (g_ospf.lsdb[i].valid && lsa_same(&g_ospf.lsdb[i].hdr, h))
-            return &g_ospf.lsdb[i];
+    if (g_ospf.lsa_index_gen != g_ospf.topo_gen)
+        lsa_index_rebuild_locked();
+    uint32_t slot = lsa_hash_key(h);
+    while (g_ospf.lsa_index[slot]) {
+        ospf_lsa_t *e = &g_ospf.lsdb[g_ospf.lsa_index[slot] - 1];
+        if (e->valid && lsa_same(&e->hdr, h))
+            return e;
+        slot = (slot + 1) & (OSPF_LSA_HASH_SIZE - 1);
     }
     return NULL;
 }
@@ -680,6 +740,7 @@ static void remove_lsa_at(size_t i)
 {
     free(g_ospf.lsdb[i].body);
     g_ospf.lsdb[i] = g_ospf.lsdb[--g_ospf.n_lsas];
+    ospf_topo_bump();
 }
 
 static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
@@ -766,6 +827,7 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
     old->originated = time(NULL);
     old->self = false;
     old->valid = true;
+    ospf_topo_bump();
 
     char rid[INET_ADDRSTRLEN]; u32_to_rid(ntohl(h->adv_router), rid, sizeof(rid));
     hadc_dbg("ospf: LSDB install type=%u id=%08x adv=%s seq=0x%08x", h->type,
@@ -830,6 +892,8 @@ static void nbr_set_state(ospf_neighbor_t *n, nbr_state_t next)
     if (old == next)
         return;
     n->state = next;
+    if (old >= NSTATE_2WAY || next >= NSTATE_2WAY)
+        ospf_topo_bump();
 
     if (next == NSTATE_EXSTART) {
         n->adjacency_since = time(NULL);
@@ -1220,6 +1284,7 @@ static ospf_neighbor_t *find_or_add_neighbor(uint32_t rid, struct in_addr ip)
     free_slot->router_id = rid;
     free_slot->ip = ip;
     free_slot->state = NSTATE_DOWN;
+    ospf_topo_bump();
     return free_slot;
 }
 
@@ -1388,6 +1453,8 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
         if (ntohl(nr) == g_ospf.router_id) { see_self = true; break; }
     }
 
+    if (n->ip.s_addr != src.s_addr)
+        ospf_topo_bump();
     n->ip = src;
     n->netmask.s_addr = hello->network_mask;
     n->priority = hello->priority;
@@ -1829,6 +1896,7 @@ static void expire_neighbors(void)
             nbr_reset_exchange(n);
             n->in_use = false;
             n->state = NSTATE_DOWN;
+            ospf_topo_bump();
             /* Standard: flush a dead neighbor's LSAs (we were adjacent). Skip
              * during a graceful restart so the LSDB and its routes stay put. */
             if (flush && !graceful)
@@ -2124,6 +2192,7 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
         if (g_ospf.nbrs[i].in_use && g_ospf.nbrs[i].state >= NSTATE_2WAY)
             flood_self_lsas_to_neighbor(&g_ospf.nbrs[i]);
     }
+    ospf_topo_bump(); /* self LSAs were replaced; invalidate LSA/SPF caches */
     g_ospf.persist_dirty = true;
 }
 
@@ -2165,8 +2234,11 @@ static void ospf_tick_locked(void)
     g_ospf.dead_interval = (uint32_t)ctx->conf.ospf.dead_interval_s;
 
     time_t now = time(NULL);
+    /* getifaddrs() + per-interface name resolution is a syscall-heavy dump:
+     * 5 s is frequent enough to recover interface churn without doing it on
+     * every 1 s tick (external address changes also wake the executor monitor). */
     static time_t last_if_refresh;
-    if (last_if_refresh == 0 || now != last_if_refresh) {
+    if (last_if_refresh == 0 || now - last_if_refresh >= 5) {
         refresh_ifaces(ctx);
         last_if_refresh = now;
     }
@@ -2296,6 +2368,11 @@ void hadc_ospf_tick(hadc_ctx_t *ctx)
     OSPF_UNLOCK();
 }
 
+uint64_t hadc_ospf_generation(void)
+{
+    return __atomic_load_n(&g_ospf.topo_gen, __ATOMIC_ACQUIRE);
+}
+
 
 static struct in_addr nbr_nexthop_for(uint32_t adv_router)
 {
@@ -2310,22 +2387,11 @@ static struct in_addr nbr_nexthop_for(uint32_t adv_router)
     return gw;
 }
 
-static const ospf_lsa_t *find_router_lsa(uint32_t adv_router)
-{
-    for (size_t i = 0; i < g_ospf.n_lsas; i++) {
-        const ospf_lsa_t *e = &g_ospf.lsdb[i];
-        if (!e->valid || e->hdr.type != OSPF_LSA_ROUTER)
-            continue;
-        if (ntohl(e->hdr.adv_router) == adv_router)
-            return e;
-    }
-    return NULL;
-}
-
 typedef struct {
     uint32_t rid;
     uint32_t dist;
     struct in_addr nexthop;
+    const ospf_lsa_t *rlsa;
     bool known;
     bool visited;
 } spf_node_t;
@@ -2357,32 +2423,24 @@ static int spf_add_node(spf_node_t *nodes, size_t max, size_t *nn, uint32_t rid)
     return (int)(*nn)++;
 }
 
-/* Minimal intra-area SPF (Dijkstra) over Router-LSAs to resolve nexthop to a
- * router (ASBR/advertising router). Seeds with directly adjacent neighbors as
- * first hops; traverses point-to-point router links (type 1). Transit/network
- * links are not modeled (no Network-LSA origination in this edge-only speaker),
- * so paths requiring them may remain unresolved. */
-static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
+/* Minimal intra-area SPF (Dijkstra) over Router-LSAs. Seeds with directly
+ * adjacent neighbors as first hops and traverses point-to-point router links
+ * (type 1); transit/network links are not modeled in this edge-only speaker.
+ * The full Dijkstra is run once per topology generation and the resolved
+ * first-hops are cached, instead of re-running SPF for every LSA/prefix. */
+static void spf_rebuild_cache_locked(void)
 {
-    if (out_nh) out_nh->s_addr = 0;
-    if (dest_rid == 0 || dest_rid == g_ospf.router_id)
-        return false;
-
-    /* direct adjacency first */
-    struct in_addr direct = nbr_nexthop_for(dest_rid);
-    if (direct.s_addr != 0 && nexthop_on_fabric(direct)) {
-        if (out_nh) *out_nh = direct;
-        return true;
-    }
-
     spf_node_t nodes[OSPF_MAX_LSAS + OSPF_MAX_NEIGHBORS + 1] = {0};
     size_t nn = 0;
     const size_t nodes_max = sizeof(nodes) / sizeof(nodes[0]);
 
+    g_ospf.spf_ncache = 0;
+
     int self_idx = spf_add_node(nodes, nodes_max, &nn, g_ospf.router_id);
-    if (self_idx < 0) return false;
-    nodes[self_idx].known = true;
-    nodes[self_idx].dist = 0;
+    if (self_idx >= 0) {
+        nodes[self_idx].known = true;
+        nodes[self_idx].dist = 0;
+    }
 
     /* seed direct neighbors */
     for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
@@ -2399,10 +2457,14 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
         }
     }
 
-    /* add all router-LSA vertices */
+    /* add all router-LSA vertices, remembering the LSA for each vertex so the
+     * Dijkstra loop never needs a linear find_router_lsa() scan */
     for (size_t i = 0; i < g_ospf.n_lsas; i++) {
-        if (g_ospf.lsdb[i].valid && g_ospf.lsdb[i].hdr.type == OSPF_LSA_ROUTER)
-            spf_add_node(nodes, nodes_max, &nn, ntohl(g_ospf.lsdb[i].hdr.adv_router));
+        if (!g_ospf.lsdb[i].valid || g_ospf.lsdb[i].hdr.type != OSPF_LSA_ROUTER)
+            continue;
+        int vi = spf_add_node(nodes, nodes_max, &nn, ntohl(g_ospf.lsdb[i].hdr.adv_router));
+        if (vi >= 0 && nodes[vi].rlsa == NULL)
+            nodes[vi].rlsa = &g_ospf.lsdb[i];
     }
 
     for (;;) {
@@ -2413,9 +2475,8 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
         }
         if (u < 0) break;
         nodes[u].visited = true;
-        if (nodes[u].rid == dest_rid) break;
 
-        const ospf_lsa_t *rlsa = find_router_lsa(nodes[u].rid);
+        const ospf_lsa_t *rlsa = nodes[u].rlsa;
         if (!rlsa || rlsa->body_len < 4) continue;
         uint16_t nlinks = 0;
         memcpy(&nlinks, rlsa->body + 2, 2);
@@ -2440,9 +2501,28 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
     }
 
     for (size_t i = 0; i < nn; i++) {
-        if (nodes[i].rid == dest_rid && nodes[i].known && nodes[i].nexthop.s_addr != 0 &&
-            nexthop_on_fabric(nodes[i].nexthop)) {
-            if (out_nh) *out_nh = nodes[i].nexthop;
+        if (nodes[i].rid == g_ospf.router_id) continue;
+        if (!nodes[i].known || nodes[i].nexthop.s_addr == 0 ||
+            !nexthop_on_fabric(nodes[i].nexthop))
+            continue;
+        g_ospf.spf_cache[g_ospf.spf_ncache].rid = nodes[i].rid;
+        g_ospf.spf_cache[g_ospf.spf_ncache].nh = nodes[i].nexthop;
+        if (++g_ospf.spf_ncache >= sizeof(g_ospf.spf_cache) / sizeof(g_ospf.spf_cache[0]))
+            break;
+    }
+    g_ospf.spf_gen = g_ospf.topo_gen;
+}
+
+static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
+{
+    if (out_nh) out_nh->s_addr = 0;
+    if (dest_rid == 0 || dest_rid == g_ospf.router_id)
+        return false;
+    if (g_ospf.spf_gen != g_ospf.topo_gen)
+        spf_rebuild_cache_locked();
+    for (size_t i = 0; i < g_ospf.spf_ncache; i++) {
+        if (g_ospf.spf_cache[i].rid == dest_rid) {
+            if (out_nh) *out_nh = g_ospf.spf_cache[i].nh;
             return true;
         }
     }
@@ -2452,6 +2532,7 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
 
 static size_t ospf_default_candidates_locked(hadc_ctx_t *ctx, hadc_routing_default_candidate_t *out, size_t max)
 {
+    time_t now = time(NULL);
     size_t n = 0;
     if (!g_ospf.enabled || !out || max == 0)
         return 0;
@@ -2496,7 +2577,7 @@ static size_t ospf_default_candidates_locked(hadc_ctx_t *ctx, hadc_routing_defau
         char rid[INET_ADDRSTRLEN];
         u32_to_rid(ntohl(e->hdr.adv_router), rid, sizeof(rid));
         snprintf(c->origin, sizeof(c->origin), "%s", rid);
-        c->age_s = lsa_effective_age(e);
+        c->age_s = lsa_effective_age(e, now);
         if (ctx) {
             for (size_t m = 0; m < ctx->conf.n_members; m++) {
                 char ms[INET_ADDRSTRLEN] = "";
@@ -2554,6 +2635,7 @@ static bool is_self_originated_prefix(struct in_addr pfx, struct in_addr mask)
 static size_t ospf_learned_routes_locked(hadc_ctx_t *ctx, hadc_ospf_learned_route_t *out, size_t max)
 {
     (void)ctx;
+    time_t now = time(NULL);
     size_t n = 0;
     if (!g_ospf.enabled || !out || max == 0)
         return 0;
@@ -2587,7 +2669,7 @@ static size_t ospf_learned_routes_locked(hadc_ctx_t *ctx, hadc_ospf_learned_rout
                 hadc_ospf_learned_route_t *r = &out[n++];
                 memset(r, 0, sizeof(*r));
                 r->prefix = pfx; r->mask = mask; r->nexthop = nh; r->metric = metric;
-                r->lsa_type = e->hdr.type; r->valid = true; r->age_s = lsa_effective_age(e);
+                r->lsa_type = e->hdr.type; r->valid = true; r->age_s = lsa_effective_age(e, now);
                 r->prefixlen = hadc_ipv4_netmask_prefix(mask);
                 u32_to_rid(ntohl(e->hdr.adv_router), r->origin, sizeof(r->origin));
             }
@@ -2623,7 +2705,7 @@ static size_t ospf_learned_routes_locked(hadc_ctx_t *ctx, hadc_ospf_learned_rout
         hadc_ospf_learned_route_t *r = &out[n++];
         memset(r, 0, sizeof(*r));
         r->prefix = pfx; r->mask = mask; r->nexthop = nh; r->metric = metric;
-        r->lsa_type = e->hdr.type; r->valid = true; r->age_s = lsa_effective_age(e);
+        r->lsa_type = e->hdr.type; r->valid = true; r->age_s = lsa_effective_age(e, now);
         r->prefixlen = hadc_ipv4_netmask_prefix(mask);
         u32_to_rid(ntohl(e->hdr.adv_router), r->origin, sizeof(r->origin));
     }

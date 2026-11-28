@@ -8,6 +8,8 @@
 #include <ifaddrs.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <poll.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -23,6 +25,30 @@
 #define HADC_ROUTING_MAX_PREFIXES 64
 #define HADC_ROUTING_MAX_INSTALLED 128
 #define HADC_ROUTING_MAX_KERNEL_ROUTES 1024
+#define ROUTE_IDX_HASH 512
+
+/* Bucket chains over the kernel route snapshot and the to-do list, so
+ * per-route disposition is O(1) instead of scanning all 1024 kernel rows. */
+typedef struct {
+    int32_t buckets[ROUTE_IDX_HASH];
+    int32_t next[HADC_ROUTING_MAX_KERNEL_ROUTES];
+} kernel_route_idx_t;
+
+typedef struct {
+    int32_t buckets[ROUTE_IDX_HASH];
+    int32_t next[HADC_ROUTING_MAX_INSTALLED];
+} todo_idx_t;
+
+static uint32_t route_key_hash(struct in_addr prefix, unsigned plen, uint32_t extra)
+{
+    uint32_t x = prefix.s_addr ^ (plen * 0x9e3779b9u) ^ extra;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x & (ROUTE_IDX_HASH - 1);
+}
 
 typedef struct {
     struct in_addr prefix;
@@ -214,12 +240,47 @@ static void compute_want_prefixes(hadc_ctx_t *ctx, bool enabled, bool master_own
 }
 
 
+/* One long-lived netlink socket for route operations: opening/closing per
+ * route was a syscall storm when many learned routes change together. */
+static int g_rtnl_fd = -1;
+static uint32_t g_rtnl_seq;
+static pthread_mutex_t g_rtnl_send_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Wait briefly for the ACK matching this request's sequence. Called with the
+ * send lock held; the bounded poll keeps the critical section short. */
+static void rtmsg_drain_ack(int fd, uint32_t seq, int *rc)
+{
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    char ack[512];
+    for (;;) {
+        if (poll(&pfd, 1, 200) <= 0)
+            return;
+        ssize_t n = recv(fd, ack, sizeof(ack), MSG_DONTWAIT);
+        if (n < (ssize_t)sizeof(struct nlmsghdr))
+            return;
+        for (struct nlmsghdr *nh = (struct nlmsghdr *)ack; NLMSG_OK(nh, (unsigned)n);
+             nh = NLMSG_NEXT(nh, n)) {
+            if (nh->nlmsg_type == NLMSG_ERROR && nh->nlmsg_seq == seq) {
+                const struct nlmsgerr *e = (const struct nlmsgerr *)NLMSG_DATA(nh);
+                if (e->error < 0)
+                    *rc = e->error;
+                return;
+            }
+        }
+    }
+}
+
 static int rtmsg_send(int type, unsigned flags, struct in_addr prefix, unsigned prefixlen,
                        struct in_addr nexthop)
 {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0)
-        return -1;
+    pthread_mutex_lock(&g_rtnl_send_lock);
+    if (g_rtnl_fd < 0) {
+        g_rtnl_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+        if (g_rtnl_fd < 0) {
+            pthread_mutex_unlock(&g_rtnl_send_lock);
+            return -1;
+        }
+    }
     struct {
         struct nlmsghdr nh;
         struct rtmsg rt;
@@ -229,7 +290,7 @@ static int rtmsg_send(int type, unsigned flags, struct in_addr prefix, unsigned 
     req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
     req.nh.nlmsg_type = type;
     req.nh.nlmsg_flags = NLM_F_REQUEST | flags;
-    req.nh.nlmsg_seq = 1;
+    req.nh.nlmsg_seq = ++g_rtnl_seq;
     req.nh.nlmsg_pid = 0;
     req.rt.rtm_family = AF_INET;
     req.rt.rtm_dst_len = (unsigned char)prefixlen;
@@ -251,25 +312,19 @@ static int rtmsg_send(int type, unsigned flags, struct in_addr prefix, unsigned 
     req.nh.nlmsg_len += RTA_SPACE(4);
 
     struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
+    int fd = g_rtnl_fd;
     int rc = 0;
     if (sendto(fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0)
         rc = -1;
-    /* best-effort: drain ack/error for create/replace; ignore for delete */
-    if (rc == 0 && (flags & NLM_F_ACK)) {
-        char ack[512];
-        struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ssize_t n = recv(fd, ack, sizeof(ack), 0);
-        if (n >= (ssize_t)sizeof(struct nlmsghdr)) {
-            struct nlmsghdr *nh = (struct nlmsghdr *)ack;
-            if (nh->nlmsg_type == NLMSG_ERROR) {
-                const struct nlmsgerr *e = (const struct nlmsgerr *)NLMSG_DATA(nh);
-                if (e->error < 0)
-                    rc = e->error;
-            }
-        }
-    }
-    close(fd);
+    pthread_mutex_unlock(&g_rtnl_send_lock);
+    if (rc < 0)
+        return rc;
+    /* best-effort: drain acks/errors for create/replace; ignore for delete.
+     * Match the sequence so stale notifications from earlier sends cannot be
+     * mistaken for this operation's result. Wait outside the send lock so no
+     * other route operation is blocked by the (bounded, 200 ms) ACK wait. */
+    if (flags & NLM_F_ACK)
+        rtmsg_drain_ack(fd, req.nh.nlmsg_seq, &rc);
     return rc;
 }
 
@@ -362,13 +417,25 @@ typedef enum {
  * namespace, including routes orphaned in the kernel by a process restart. A
  * changed nexthop is withdrawn so the wanted one can be installed. During a
  * graceful restart the old nexthop is left in place until the window ends. */
+static void kernel_route_idx_build(kernel_route_idx_t *idx,
+    const hadc_kernel_route_t *routes, size_t nroutes)
+{
+    memset(idx->buckets, 0xff, sizeof(idx->buckets));
+    for (size_t i = 0; i < nroutes; i++) {
+        uint32_t b = route_key_hash(routes[i].prefix, routes[i].prefixlen, 0);
+        idx->next[i] = idx->buckets[b];
+        idx->buckets[b] = (int32_t)i;
+    }
+}
+
 static kernel_route_disposition_t
-kernel_route_disposition(const hadc_kernel_route_t *routes, size_t nroutes,
+kernel_route_disposition(const hadc_kernel_route_t *routes, const kernel_route_idx_t *idx,
                          const hadc_routing_installed_t *want, bool replace_stale)
 {
     kernel_route_disposition_t result = KERNEL_ROUTE_FREE;
-    for (size_t i = 0; i < nroutes; i++) {
-        const hadc_kernel_route_t *kr = &routes[i];
+    uint32_t b = route_key_hash(want->prefix, want->prefixlen, 0);
+    for (int32_t ri = idx->buckets[b]; ri >= 0; ri = idx->next[ri]) {
+        const hadc_kernel_route_t *kr = &routes[ri];
         if (kr->prefixlen != want->prefixlen || kr->prefix.s_addr != want->prefix.s_addr)
             continue;
         if (kr->protocol != RTPROT_OSPF) {
@@ -393,17 +460,38 @@ kernel_route_disposition(const hadc_kernel_route_t *routes, size_t nroutes,
     return result;
 }
 
-static bool nexthop_reachable_on_fabric(struct in_addr nh, struct ifaddrs *ifas)
+typedef struct { uint32_t net, mask; } hadc_local_net_t;
+
+static size_t collect_local_nets(struct ifaddrs *ifas, hadc_local_net_t **out)
 {
-    if (nh.s_addr == 0 || !ifas) return false;
+    size_t n = 0, cap = 0;
+    *out = NULL;
     for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
         if (!ifa->ifa_netmask) continue;
-        struct in_addr a = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
-        struct in_addr m = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr;
-        if ((a.s_addr & m.s_addr) == (nh.s_addr & m.s_addr))
-            return true;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 32;
+            hadc_local_net_t *grown = realloc(*out, cap * sizeof(*grown));
+            if (!grown)
+                break; /* OOM: use the entries collected so far */
+            *out = grown;
+        }
+        uint32_t a = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr;
+        uint32_t m = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
+        (*out)[n].mask = m;
+        (*out)[n].net = a & m;
+        n++;
     }
+    return n;
+}
+
+static bool nexthop_reachable_on_fabric(struct in_addr nh,
+    const hadc_local_net_t *nets, size_t nnets)
+{
+    if (nh.s_addr == 0) return false;
+    for (size_t i = 0; i < nnets; i++)
+        if ((nh.s_addr & nets[i].mask) == nets[i].net)
+            return true;
     return false;
 }
 
@@ -424,18 +512,22 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     if (nlearn > 0 && getifaddrs(&ifas) != 0)
         ifas = NULL;
 
+    hadc_local_net_t *local_nets = NULL;
+    size_t n_local_nets = ifas ? collect_local_nets(ifas, &local_nets) : 0;
+
     hadc_routing_installed_t want[HADC_ROUTING_MAX_INSTALLED];
     size_t nwant = 0;
     for (size_t i = 0; i < nlearn && nwant < HADC_ROUTING_MAX_INSTALLED; i++) {
         if (!learned[i].valid) continue;
         if (learned[i].nexthop.s_addr == 0) continue;
-        if (!nexthop_reachable_on_fabric(learned[i].nexthop, ifas)) continue;
+        if (!nexthop_reachable_on_fabric(learned[i].nexthop, local_nets, n_local_nets)) continue;
         want[nwant].prefix = learned[i].prefix;
         want[nwant].prefixlen = learned[i].prefixlen;
         want[nwant].nexthop = learned[i].nexthop;
         want[nwant].valid = true;
         nwant++;
     }
+    free(local_nets);
     if (ifas)
         freeifaddrs(ifas);
 
@@ -455,15 +547,25 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
      * briefly drops to Init, its nexthop cannot be resolved, and the resulting
      * smaller want[] would otherwise withdraw routes that must survive the
      * restart. Newly wanted routes are still installed below. */
+    todo_idx_t todo_idx;
+    memset(todo_idx.buckets, 0xff, sizeof(todo_idx.buckets));
+    for (size_t j = 0; j < ntodo; j++) {
+        uint32_t b = route_key_hash(todo[j].prefix, todo[j].prefixlen, todo[j].nexthop.s_addr);
+        todo_idx.next[j] = todo_idx.buckets[b];
+        todo_idx.buckets[b] = (int32_t)j;
+    }
+
     if (graceful) {
         /* Don't withdraw anything, but still mark already-installed routes so
          * the install loop below doesn't re-add them needlessly. A route whose
          * nexthop changed mid-grace keeps its old one until the window ends. */
         for (size_t i = 0; i < g_rs.n_installed; i++) {
-            for (size_t j = 0; j < ntodo; j++) {
-                if (g_rs.installed[i].prefix.s_addr == todo[j].prefix.s_addr &&
-                    g_rs.installed[i].prefixlen == todo[j].prefixlen &&
-                    g_rs.installed[i].nexthop.s_addr == todo[j].nexthop.s_addr) {
+            uint32_t b = route_key_hash(g_rs.installed[i].prefix, g_rs.installed[i].prefixlen,
+                                        g_rs.installed[i].nexthop.s_addr);
+            for (int32_t j = todo_idx.buckets[b]; j >= 0; j = todo_idx.next[j]) {
+                if (todo[j].valid && todo[j].prefix.s_addr == g_rs.installed[i].prefix.s_addr &&
+                    todo[j].prefixlen == g_rs.installed[i].prefixlen &&
+                    todo[j].nexthop.s_addr == g_rs.installed[i].nexthop.s_addr) {
                     todo[j].valid = false;
                     break;
                 }
@@ -472,10 +574,12 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     } else {
         for (size_t i = 0; i < g_rs.n_installed; ) {
             bool keep = false;
-            for (size_t j = 0; j < ntodo; j++) {
-                if (g_rs.installed[i].prefix.s_addr == todo[j].prefix.s_addr &&
-                    g_rs.installed[i].prefixlen == todo[j].prefixlen &&
-                    g_rs.installed[i].nexthop.s_addr == todo[j].nexthop.s_addr) {
+            uint32_t b = route_key_hash(g_rs.installed[i].prefix, g_rs.installed[i].prefixlen,
+                                        g_rs.installed[i].nexthop.s_addr);
+            for (int32_t j = todo_idx.buckets[b]; j >= 0; j = todo_idx.next[j]) {
+                if (todo[j].valid && todo[j].prefix.s_addr == g_rs.installed[i].prefix.s_addr &&
+                    todo[j].prefixlen == g_rs.installed[i].prefixlen &&
+                    todo[j].nexthop.s_addr == g_rs.installed[i].nexthop.s_addr) {
                     keep = true;
                     todo[j].valid = false; /* already present */
                     break;
@@ -498,12 +602,14 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
      * routes owned by anyone else are left alone. */
     hadc_kernel_route_t kernel_routes[HADC_ROUTING_MAX_KERNEL_ROUTES];
     size_t nkernel = nwant ? kernel_routes_snapshot(kernel_routes, HADC_ROUTING_MAX_KERNEL_ROUTES) : 0;
+    kernel_route_idx_t kernel_idx;
+    kernel_route_idx_build(&kernel_idx, kernel_routes, nkernel);
 
     for (size_t j = 0; j < ntodo; j++) {
         if (!todo[j].valid) continue;
         if (g_rs.n_installed >= HADC_ROUTING_MAX_INSTALLED) break;
         kernel_route_disposition_t disp =
-            kernel_route_disposition(kernel_routes, nkernel, &todo[j], !graceful);
+            kernel_route_disposition(kernel_routes, &kernel_idx, &todo[j], !graceful);
         if (disp != KERNEL_ROUTE_FREE) {
             char p[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &todo[j].prefix, p, sizeof(p));
@@ -555,8 +661,26 @@ static void backend_apply_local(hadc_ctx_t *ctx, bool want_pub, bool want_def,
     g_rs.advertised_default_route = want_def;
 
     /* Install/remove fabric-learned non-default routes from LSDB (edge-only,
-     * nexthop must be on local fabric; never self-originated, never default). */
-    apply_learned_routes(ctx);
+     * nexthop must be on local fabric; never self-originated, never default).
+     * The whole path (SPF, getifaddrs, route dump) is generation-gated: it only
+     * runs when the LSDB, role or graceful state changed, with a periodic
+     * refresh so externally deleted routes still self-heal. */
+    {
+        static uint64_t last_gen = UINT64_MAX, last_ms;
+        static int last_role = -1;
+        static bool last_graceful;
+        uint64_t gen = hadc_ospf_generation();
+        bool graceful = hadc_cluster_graceful_active(ctx);
+        uint64_t now = (uint64_t)hadc_now_ms();
+        if (last_gen != gen || last_role != (int)ctx->role ||
+            last_graceful != graceful || now - last_ms >= 10000) {
+            apply_learned_routes(ctx);
+            last_gen = gen;
+            last_role = (int)ctx->role;
+            last_graceful = graceful;
+            last_ms = now;
+        }
+    }
 
     if (prev_bgw.s_addr != g_rs.backup_gw.s_addr) {
         hadc_desired_t desired;
@@ -712,6 +836,12 @@ void hadc_routing_shutdown(hadc_ctx_t *ctx)
     memset(&g_rs.local_cand, 0, sizeof(g_rs.local_cand));
     g_rs.n_remote_cands = 0;
     snprintf(g_rs.reason, sizeof(g_rs.reason), "shutdown");
+    pthread_mutex_lock(&g_rtnl_send_lock);
+    if (g_rtnl_fd >= 0) {
+        close(g_rtnl_fd);
+        g_rtnl_fd = -1;
+    }
+    pthread_mutex_unlock(&g_rtnl_send_lock);
 }
 
 void hadc_routing_set_default_candidates(hadc_ctx_t *ctx,
@@ -811,6 +941,7 @@ void hadc_routing_reconcile(hadc_ctx_t *ctx, const char *reason)
     update_local_candidate(ctx);
 
     /* Refresh fabric-learned default candidates from native OSPF LSDB. */
+    uint64_t cand_gen = hadc_ospf_generation();
     g_rs.n_remote_cands = hadc_ospf_default_candidates(ctx, g_rs.remote_cands, HADC_ROUTING_MAX_CANDIDATES);
 
     /* Desired advertisements: local owned prefixes only, edge-only. Never publish
@@ -869,7 +1000,10 @@ void hadc_routing_reconcile(hadc_ctx_t *ctx, const char *reason)
     backend_apply(ctx, want_pub, want_def, prev_bgw, g_rs.reason);
     hadc_ospf_originate(ctx, &g_rs.public_ip32, want_pub, want_def, NULL, 0);
     /* tick (hello/FSM/LSDB/SPF) runs on the OSPF thread, not the main loop */
-    g_rs.n_remote_cands = hadc_ospf_default_candidates(ctx, g_rs.remote_cands, HADC_ROUTING_MAX_CANDIDATES);
+    /* Origination only touches our own LSAs, which candidate scanning skips.
+     * Rescan only if an LSDB change raced in from the OSPF thread meanwhile. */
+    if (hadc_ospf_generation() != cand_gen)
+        g_rs.n_remote_cands = hadc_ospf_default_candidates(ctx, g_rs.remote_cands, HADC_ROUTING_MAX_CANDIDATES);
     if (prev_bgw.s_addr != g_rs.backup_gw.s_addr) {
         char oldgw[INET_ADDRSTRLEN] = "0.0.0.0", cur[INET_ADDRSTRLEN] = "0.0.0.0";
         if (prev_bgw.s_addr)
