@@ -155,7 +155,7 @@ void hadc_lease_from_json(json_t *lj, hadc_lease_t *out)
     }
     if ((v = json_object_get(lj, "gw_mac")) && json_is_string(v) &&
         strlen(json_string_value(v)) == 2 * HADC_MAC_LEN) {
-        uint8_t mac[HADC_MAC_LEN];
+        uint8_t mac[HADC_MAC_LEN] = {0};
         size_t i;
         for (i = 0; i < HADC_MAC_LEN; i++) {
             unsigned b;

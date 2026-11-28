@@ -275,12 +275,16 @@ fi
 if [[ $hold_seen == 1 ]]; then
     sleep 1
     r="$(ip netns exec "$NS1" ip -4 route show table main 2>/dev/null || true)"
-    printf '%s' "$r" | grep -q "^192\.168\.101\.0/25 via $FAB2_IP" &&
-        pass "VIP-subnet split route (lower half) steered during the hold" ||
+    if printf '%s' "$r" | grep -q "^192\.168\.101\.0/25 via $FAB2_IP"; then
+        pass "VIP-subnet split route (lower half) steered during the hold"
+    else
         fail "VIP-subnet lower-half split route missing during the hold"
-    printf '%s' "$r" | grep -q "^192\.168\.101\.128/25 via $FAB2_IP" &&
-        pass "VIP-subnet split route (upper half) steered during the hold" ||
+    fi
+    if printf '%s' "$r" | grep -q "^192\.168\.101\.128/25 via $FAB2_IP"; then
+        pass "VIP-subnet split route (upper half) steered during the hold"
+    else
         fail "VIP-subnet upper-half split route missing during the hold"
+    fi
     if ip netns exec "$NS1" ip -4 addr show dev "$VIP_IF" | grep -q "$VIP_IP"; then
         pass "node1 keeps the VIP assigned during the hold"
     else
@@ -289,24 +293,36 @@ if [[ $hold_seen == 1 ]]; then
     if [[ -n "$NFT" ]]; then
         netdev_rules="$(ip netns exec "$NS1" "$NFT" list table netdev ha_dhcpc_tk 2>/dev/null || true)"
         ip_rules="$(ip netns exec "$NS1" "$NFT" list table ip ha_dhcpc_tk 2>/dev/null || true)"
-        printf '%s' "$netdev_rules" | grep -q "arp operation reply arp saddr ip $VIP_IP drop" &&
-            pass "ARP-reply suppression rule for the VIP active on node1" ||
+        if printf '%s' "$netdev_rules" | grep -q "arp operation reply arp saddr ip $VIP_IP drop"; then
+            pass "ARP-reply suppression rule for the VIP active on node1"
+        else
             fail "ARP-reply suppression rule missing on node1"
-        printf '%s' "$ip_rules" | grep -q "ip saddr $VIP_IP drop" &&
-            pass "locally-originated VIP-source traffic dropped on node1" ||
+        fi
+        if printf '%s' "$ip_rules" | grep -q "ip saddr $VIP_IP drop"; then
+            pass "locally-originated VIP-source traffic dropped on node1"
+        else
             fail "VIP-source output drop rule missing on node1"
-        printf '%s' "$ip_rules" | grep -q "meta mark set 0x00002e05" &&
-            pass "NAT-bypass mark chains active on node1" ||
+        fi
+        if printf '%s' "$ip_rules" | grep -q "meta mark set 0x00002e05"; then
+            pass "NAT-bypass mark chains active on node1"
+        else
             fail "NAT-bypass mark rules missing on node1"
-        printf '%s' "$ip_rules" | grep -q 'fib daddr . iif oifname "fab0" notrack' &&
-            pass "FIB-based NOTRACK rule active for the fabric egress" ||
+        fi
+        if printf '%s' "$ip_rules" | grep -q 'fib daddr . iif oifname "fab0" notrack'; then
+            pass "FIB-based NOTRACK rule active for the fabric egress"
+        else
             fail "FIB-based NOTRACK rule missing for the fabric egress"
-        printf '%s' "$ip_rules" | grep -q 'iifname "fab0" notrack' &&
-            pass "NOTRACK rule active for the fabric return direction" ||
+        fi
+        if printf '%s' "$ip_rules" | grep -q 'iifname "fab0" notrack'; then
+            pass "NOTRACK rule active for the fabric return direction"
+        else
             fail "NOTRACK rule missing for the fabric return direction"
-        printf '%s' "$ip_rules" | grep -q 'iif oifname "fab0.11" notrack' &&
-            pass "NOTRACK rules installed for the dotted VLAN fabric name" ||
+        fi
+        if printf '%s' "$ip_rules" | grep -q 'iif oifname "fab0.11" notrack'; then
+            pass "NOTRACK rules installed for the dotted VLAN fabric name"
+        else
             fail "NOTRACK rules missing for the dotted VLAN fabric name"
+        fi
     else
         skip "nft CLI unavailable on this host: ARP-suppression/mark chain checks skipped"
     fi
@@ -320,8 +336,16 @@ for ((i = 0; i < 50; i++)); do
     [[ -n "$ok_node2" && -n "$ok_node1" ]] && break
     sleep 0.5
 done
-[[ -n "$ok_node2" ]] && pass "node2 promoted to master" || fail "node2 never became master"
-[[ -n "$ok_node1" ]] && pass "node1 completed the hold as slave" || fail "node1 never became slave"
+if [[ -n "$ok_node2" ]]; then
+    pass "node2 promoted to master"
+else
+    fail "node2 never became master"
+fi
+if [[ -n "$ok_node1" ]]; then
+    pass "node1 completed the hold as slave"
+else
+    fail "node1 never became slave"
+fi
 
 if [[ -n "$ok_node2" && -n "$ok_node1" ]]; then
     r1="$(ip netns exec "$NS1" ip -4 route show table main 2>/dev/null || true)"
@@ -348,27 +372,36 @@ if [[ -n "$ok_node2" && -n "$ok_node1" ]]; then
     if [[ -n "$NFT" ]]; then
         netdev_chains="$(ip netns exec "$NS1" "$NFT" -n list table netdev ha_dhcpc_tk 2>/dev/null || true)"
         ip_chains="$(ip netns exec "$NS1" "$NFT" -n list table ip ha_dhcpc_tk 2>/dev/null || true)"
-        printf '%s' "$netdev_chains" | grep -q "ar_${VIP_IF}" &&
-            fail "ARP-suppression chain lingered on node1" ||
+        if printf '%s' "$netdev_chains" | grep -q "ar_${VIP_IF}"; then
+            fail "ARP-suppression chain lingered on node1"
+        else
             pass "ARP-suppression chain cleaned up on node1"
-        printf '%s' "$ip_chains" | grep -q . &&
-            fail "takeover ip-family table lingered on node1" ||
+        fi
+        if printf '%s' "$ip_chains" | grep -q .; then
+            fail "takeover ip-family table lingered on node1"
+        else
             pass "takeover ip-family scoping cleaned up on node1"
+        fi
     fi
     # New-master takeover sequence: node2 verified its public IP + default route,
     # signaled node1 (takeover_prep), and GARPed only after node1 acked the
     # installed steering routes (takeover_ack).
-    grep -q "signaled node1 to steer via the /+1 routes" "$STATE_BASE/node2.log" &&
-        pass "node2 prepared locally and signaled node1 before GARPing" ||
+    if grep -q "signaled node1 to steer via the /+1 routes" "$STATE_BASE/node2.log"; then
+        pass "node2 prepared locally and signaled node1 before GARPing"
+    else
         fail "node2 never signaled node1 before announcing ownership"
-    grep -q "takeover_prep from node2" "$STATE_BASE/node1.log" &&
-        pass "node1 received the takeover signal from node2 and acked it" ||
+    fi
+    if grep -q "takeover_prep from node2" "$STATE_BASE/node1.log"; then
+        pass "node1 received the takeover signal from node2 and acked it"
+    else
         fail "node1 never received takeover_prep from node2"
-    grep -q "takeover_ack from node1" "$STATE_BASE/node2.log" &&
-        pass "node2 GARPed only after node1 acked the steering routes" ||
+    fi
+    if grep -q "takeover_ack from node1" "$STATE_BASE/node2.log"; then
+        pass "node2 GARPed only after node1 acked the steering routes"
+    else
         fail "node2 did not wait for node1's steering ack"
+    fi
 fi
 
 log "result: $PASS passed, $FAIL failed, $SKIP skipped"
-[[ $FAIL -eq 0 ]] || exit 1
-exit 0
+[[ $FAIL -eq 0 ]]

@@ -44,9 +44,10 @@ except Exception:
 }
 
 cluster_find_master() {
+	hosts=${1:-}
 	masters=
 	unreachable=
-	for h in "$@"; do
+	for h in $hosts; do
 		status=$(cluster_host_status "$h")
 		if [ -z "$status" ]; then
 			unreachable="${unreachable}${unreachable:+ }$h"
@@ -116,12 +117,12 @@ cluster_graceful_ctl() {
 
 cluster_graceful_disable_any() {
 	dry_run=${1:-0}
-	shift || true
+	hosts=${2:-}
 	if [ "$dry_run" -eq 1 ]; then
 		echo "dry-run: would try graceful-restart disable on any host"
 		return 0
 	fi
-	for h in "$@"; do
+	for h in $hosts; do
 		out=$(ssh -o BatchMode=yes -o ConnectTimeout=5 -q "root@$h" "ha-dhcpc ctl graceful-restart disable" 2>/dev/null || true)
 		case "$out" in
 		*'"ok":true'*|*'"ok": true'*)

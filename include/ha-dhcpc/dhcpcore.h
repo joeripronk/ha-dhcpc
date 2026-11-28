@@ -30,7 +30,7 @@ int hadc_dhcpcore_step(hadc_ctx_t *ctx);   /* pump engine + timers */
 
 /* Daemon-side: keep the engine's lease file current on slaves so a promoted
  * node resumes renew-only on the synced lease (plan §4/§5). */
-int hadc_dhcpcore_write_lease_file(hadc_ctx_t *ctx, const hadc_lease_t *lease);
+int hadc_dhcpcore_write_lease_file(const hadc_ctx_t *ctx, const hadc_lease_t *lease);
 
 /* Config reload (plan §6): push the live-settable knobs (retention, rate
  * limit, renew retry) to a running engine; requested options and the hook

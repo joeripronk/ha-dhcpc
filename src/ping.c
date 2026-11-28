@@ -184,7 +184,7 @@ static void ping_ready(hadc_ctx_t *ctx, int fd)
     hadc_maint_unlock();
 }
 
-static void send_probe(hadc_ctx_t *ctx, uint64_t now)
+static void send_probe(const hadc_ctx_t *ctx, uint64_t now)
 {
     uint8_t buf[sizeof(struct icmphdr) + GWPING_PAYLOAD];
     struct icmphdr *icmp = (struct icmphdr *)buf;
@@ -314,11 +314,9 @@ void hadc_gwping_tick(hadc_ctx_t *ctx)
     }
     if (g_fd < 0) {
         if (ctx->gwping_start_after_ms && (uint64_t)hadc_now_ms() >= ctx->gwping_start_after_ms) {
-            uint64_t due = ctx->gwping_start_after_ms;
             ctx->gwping_start_after_ms = 0;
             hadc_gwping_start(ctx);
-            if (due)
-                hadc_info("gwping: delayed probe start reached");
+            hadc_info("gwping: delayed probe start reached");
         }
         hadc_maint_unlock();
         return;

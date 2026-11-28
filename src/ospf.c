@@ -109,7 +109,6 @@ typedef struct {
     uint32_t router_id; /* host order */
     struct in_addr ip;
     struct in_addr netmask;
-    uint32_t area;
     uint8_t priority;
     uint32_t dr;
     uint32_t bdr;
@@ -125,7 +124,6 @@ typedef struct {
     uint32_t dd_seq;
     uint32_t dd_last_recv_seq;
     bool dd_master;
-    bool dd_last_sent_init;
     bool dd_needs_headers; /* first header-bearing DBD from master still expected */
     size_t dd_tx_offset; /* next LSDB index to advertise in a DBD page */
     time_t last_dbdesc_sent;
@@ -249,7 +247,7 @@ static void ospf_tick_locked(void);
 static void *ospf_thread_main(void *arg);
 static size_t flush_lsas_maxage_adv(uint32_t adv_net);
 
-static void refresh_ifaces(hadc_ctx_t *ctx)
+static void refresh_ifaces(const hadc_ctx_t *ctx)
 {
     struct ifaddrs *ifas = NULL, *ifa;
     ospf_if_t prev[OSPF_MAX_IFACES];
@@ -919,7 +917,7 @@ static void nbr_lsreq_remove(ospf_neighbor_t *n, const ospf_lsa_hdr_t *h)
     }
 }
 
-static bool nbr_has_lsreq(ospf_neighbor_t *n)
+static bool nbr_has_lsreq(const ospf_neighbor_t *n)
 {
     for (size_t i = 0; i < OSPF_MAX_LSREQ; i++)
         if (n->ls_req[i].in_use) return true;
@@ -1127,7 +1125,7 @@ void hadc_ospf_flush_lsas_of_peer(struct in_addr peer_ip)
         return;
     OSPF_LOCK();
     for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
-        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        const ospf_neighbor_t *n = &g_ospf.nbrs[i];
         if (!n->in_use || n->state < NSTATE_2WAY || n->ip.s_addr != peer_ip.s_addr)
             continue;
         uint32_t rid = n->router_id;
@@ -1438,7 +1436,7 @@ static ospf_if_t *iface_for_src(struct in_addr src)
     return g_ospf.n_ifaces ? &g_ospf.ifaces[0] : NULL;
 }
 
-static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, ospf_if_t *iface)
+static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, const ospf_if_t *iface)
 {
     if (len < sizeof(ospf_hdr_t) + 4)
         return;
@@ -1549,7 +1547,7 @@ static void handle_lsack(const uint8_t *pkt, size_t len, struct in_addr src)
     }
 }
 
-static void handle_lsreq(const uint8_t *pkt, size_t len, struct in_addr src, ospf_if_t *iface)
+static void handle_lsreq(const uint8_t *pkt, size_t len, struct in_addr src, const ospf_if_t *iface)
 {
     if (len < sizeof(ospf_hdr_t) + 12)
         return;
@@ -1574,7 +1572,7 @@ static void handle_lsreq(const uint8_t *pkt, size_t len, struct in_addr src, osp
             key.type = (uint8_t)ntohl(type);
             key.id = id;
             key.adv_router = adv;
-            ospf_lsa_t *e = find_lsa(&key);
+            const ospf_lsa_t *e = find_lsa(&key);
             if (!e || !e->valid)
                 continue;
             size_t l = sizeof(ospf_lsa_hdr_t) + e->body_len;
@@ -1752,7 +1750,7 @@ static void ospf_drain_rx_locked(void)
 {
     uint8_t buf[2048];
     for (;;) {
-        struct sockaddr_in src;
+        struct sockaddr_in src = {0};
         socklen_t slen = sizeof(src);
         ssize_t n = recvfrom(g_ospf.fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &slen);
         if (n < 0) {
@@ -1850,7 +1848,7 @@ static uint32_t orig_hash(bool want_pub, struct in_addr pub, bool want_def, hadc
     FNV(pub.s_addr);
     FNV(want_def);
     for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
-        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        const ospf_neighbor_t *n = &g_ospf.nbrs[i];
         if (n->in_use && n->state >= NSTATE_2WAY)
             FNV(n->router_id);
     }
@@ -2337,13 +2335,26 @@ static bool nexthop_on_fabric(struct in_addr nh)
     if (nh.s_addr == 0)
         return false;
     for (size_t i = 0; i < g_ospf.n_ifaces; i++) {
-        ospf_if_t *oi = &g_ospf.ifaces[i];
+        const ospf_if_t *oi = &g_ospf.ifaces[i];
         if (!oi->up || oi->mask.s_addr == 0)
             continue;
         if ((nh.s_addr & oi->mask.s_addr) == oi->network.s_addr)
             return true;
     }
     return false;
+}
+
+static int spf_add_node(spf_node_t *nodes, size_t max, size_t *nn, uint32_t rid)
+{
+    for (size_t i = 0; i < *nn; i++)
+        if (nodes[i].rid == rid)
+            return (int)i;
+    if (*nn >= max)
+        return -1;
+    memset(&nodes[*nn], 0, sizeof(nodes[*nn]));
+    nodes[*nn].rid = rid;
+    nodes[*nn].dist = UINT32_MAX;
+    return (int)(*nn)++;
 }
 
 /* Minimal intra-area SPF (Dijkstra) over Router-LSAs to resolve nexthop to a
@@ -2364,27 +2375,21 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
         return true;
     }
 
-    spf_node_t nodes[OSPF_MAX_LSAS + OSPF_MAX_NEIGHBORS + 1];
+    spf_node_t nodes[OSPF_MAX_LSAS + OSPF_MAX_NEIGHBORS + 1] = {0};
     size_t nn = 0;
+    const size_t nodes_max = sizeof(nodes) / sizeof(nodes[0]);
 
-    #define SPF_ADD(r) ({ \
-        int _idx = -1; \
-        for (size_t _i = 0; _i < nn; _i++) if (nodes[_i].rid == (r)) { _idx = (int)_i; break; } \
-        if (_idx < 0 && nn < sizeof(nodes)/sizeof(nodes[0])) { \
-            memset(&nodes[nn], 0, sizeof(nodes[nn])); nodes[nn].rid = (r); nodes[nn].dist = UINT32_MAX; _idx = (int)nn++; \
-        } _idx; })
-
-    int self_idx = SPF_ADD(g_ospf.router_id);
+    int self_idx = spf_add_node(nodes, nodes_max, &nn, g_ospf.router_id);
     if (self_idx < 0) return false;
     nodes[self_idx].known = true;
     nodes[self_idx].dist = 0;
 
     /* seed direct neighbors */
     for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
-        ospf_neighbor_t *nb = &g_ospf.nbrs[i];
+        const ospf_neighbor_t *nb = &g_ospf.nbrs[i];
         if (!nb->in_use || nb->state < NSTATE_2WAY)
             continue;
-        int ni = SPF_ADD(nb->router_id);
+        int ni = spf_add_node(nodes, nodes_max, &nn, nb->router_id);
         if (ni < 0) continue;
         if (!nexthop_on_fabric(nb->ip)) continue;
         if (1 < nodes[ni].dist) {
@@ -2397,7 +2402,7 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
     /* add all router-LSA vertices */
     for (size_t i = 0; i < g_ospf.n_lsas; i++) {
         if (g_ospf.lsdb[i].valid && g_ospf.lsdb[i].hdr.type == OSPF_LSA_ROUTER)
-            SPF_ADD(ntohl(g_ospf.lsdb[i].hdr.adv_router));
+            spf_add_node(nodes, nodes_max, &nn, ntohl(g_ospf.lsdb[i].hdr.adv_router));
     }
 
     for (;;) {
@@ -2423,7 +2428,7 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
             uint16_t lm = 0; memcpy(&lm, rlsa->body + off + 10, 2);
             uint32_t cost = ntohs(lm);
             if (cost == 0) cost = 1;
-            int vi = SPF_ADD(nbr_rid);
+            int vi = spf_add_node(nodes, nodes_max, &nn, nbr_rid);
             if (vi < 0) continue;
             uint32_t nd = nodes[u].dist + cost;
             if (!nodes[vi].known || nd < nodes[vi].dist) {
@@ -2441,7 +2446,6 @@ static bool spf_nexthop_to_router(uint32_t dest_rid, struct in_addr *out_nh)
             return true;
         }
     }
-    #undef SPF_ADD
     return false;
 }
 
@@ -2804,17 +2808,20 @@ static void *ospf_thread_main(void *arg)
         int r = poll(pfd, nfd, OSPF_TICK_MS);
         if (g_ospf.stop)
             break;
+        if (r > 0) {
+            for (nfds_t i = 0; i < nfd; i++) {
+                if (!(pfd[i].revents & POLLIN) || pfd[i].fd == g_ospf.fd)
+                    continue;
+                /* wake-up pipe: drain it, no packets to process */
+                char b;
+                while (read(pfd[i].fd, &b, 1) == 1) {}
+            }
+        }
         OSPF_LOCK();
         if (r > 0) {
             for (nfds_t i = 0; i < nfd; i++) {
-                if (!(pfd[i].revents & POLLIN))
-                    continue;
-                if (pfd[i].fd == g_ospf.fd) {
+                if ((pfd[i].revents & POLLIN) && pfd[i].fd == g_ospf.fd)
                     ospf_drain_rx_locked();
-                } else { /* wake-up pipe: drain it, no packets to process */
-                    char b;
-                    while (read(pfd[i].fd, &b, 1) == 1) {}
-                }
             }
         }
         ospf_tick_locked();

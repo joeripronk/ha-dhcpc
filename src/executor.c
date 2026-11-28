@@ -112,7 +112,7 @@ bool executor_action_is_fatal(int action_rc, bool action_is_fatal)
 
 static void set_ipv6_disabled(const char *ifname, bool disable)
 {
-    char path[128], cur[8];
+    char path[128];
     FILE *f;
     const char want = disable ? '1' : '0';
 
@@ -121,6 +121,7 @@ static void set_ipv6_disabled(const char *ifname, bool disable)
     snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/disable_ipv6", ifname);
     f = fopen(path, "r");
     if (f) {
+        char cur[8];
         size_t n = fread(cur, 1, sizeof(cur) - 1, f);
         cur[n] = '\0';
         fclose(f);
@@ -709,7 +710,6 @@ static void host_route_match_cb(struct nl_object *obj, void *p)
     struct host_match *m = p;
     struct rtnl_route *r = (struct rtnl_route *)obj;
     struct nl_addr *dst = rtnl_route_get_dst(r);
-    struct nl_addr *gw;
     int i;
 
     if (rtnl_route_get_table(r) != RT_TABLE_MAIN)
@@ -736,7 +736,7 @@ static void host_route_match_cb(struct nl_object *obj, void *p)
             return;
     }
     for (i = 0; i < rtnl_route_get_nnexthops(r); i++) {
-        gw = rtnl_route_nh_get_gateway(rtnl_route_nexthop_n(r, i));
+        struct nl_addr *gw = rtnl_route_nh_get_gateway(rtnl_route_nexthop_n(r, i));
         if (gw && nl_addr_get_len(gw) == 4 &&
             memcmp(nl_addr_get_binary_addr(gw), m->gw, 4) == 0) {
             m->found = r;
@@ -827,9 +827,8 @@ static size_t collect_prefix_routes(struct nl_cache *cache, const struct in_addr
 /* True when a route has at least one nexthop via gw. */
 static bool route_has_gateway(struct rtnl_route *r, const struct in_addr *gw)
 {
-    struct nl_addr *g;
     for (int i = 0; i < rtnl_route_get_nnexthops(r); i++) {
-        g = rtnl_route_nh_get_gateway(rtnl_route_nexthop_n(r, i));
+        struct nl_addr *g = rtnl_route_nh_get_gateway(rtnl_route_nexthop_n(r, i));
         if (g && nl_addr_get_len(g) == 4 &&
             memcmp(nl_addr_get_binary_addr(g), gw, 4) == 0)
             return true;
@@ -1029,7 +1028,6 @@ static void run_hook(char *const argv[], const hadc_desired_t *prev,
 {
     char e_reason[96], e_if[96], e_newip[96], e_oldip[96], e_mask[96], e_gw[96];
     char e_dns[512];
-    struct in_addr mask;
     char *envp[9];
     size_t n = 0, pos;
     pid_t pid;
@@ -1037,7 +1035,7 @@ static void run_hook(char *const argv[], const hadc_desired_t *prev,
 
     {
         char abuf[INET_ADDRSTRLEN], obuf[INET_ADDRSTRLEN], mbuf[INET_ADDRSTRLEN], gbuf[INET_ADDRSTRLEN];
-        mask = hadc_ipv4_prefix_mask(d->prefixlen);
+        struct in_addr mask = hadc_ipv4_prefix_mask(d->prefixlen);
         snprintf(e_reason, sizeof(e_reason), "reason=%s", reason);
         snprintf(e_if, sizeof(e_if), "interface=%s", d->interface);
         snprintf(e_newip, sizeof(e_newip), "new_ip_address=%s",
@@ -2041,7 +2039,7 @@ int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired, const ch
          * external manager (netifd reload, ip addr flush) may have removed
          * what we applied. Verify against live state before declaring a
          * no-op. */
-        int v = verify_desired(ctx, desired, g_applied_valid ? &g_applied : NULL);
+        int v = verify_desired(ctx, desired, &g_applied);
         g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
         if (v == 0) {
             /* Live state now matches the promise, so any earlier apply failure
@@ -2430,7 +2428,6 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
         struct in_addr split_high;
         const struct in_addr *split[2];
         vip_split_t vips[VIP_SPLIT_MAX];
-        size_t n_vips;
         split_high.s_addr = htonl(0x80000000u);
         split[0] = &split_low;
         split[1] = &split_high;
@@ -2451,7 +2448,7 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
                     hadc_info("executor: added steering route %s/1 via %s (reason=%s)",
                         dstbuf, viabuf, reason);
             }
-            n_vips = vip_splits(desired, &desired->steer_via, vips, VIP_SPLIT_MAX);
+            size_t n_vips = vip_splits(desired, &desired->steer_via, vips, VIP_SPLIT_MAX);
             for (size_t i = 0; i < n_vips; i++) {
                 char dstbuf[INET_ADDRSTRLEN];
                 hadc_ipv4_format(vips[i].net, dstbuf, sizeof(dstbuf));
@@ -2797,7 +2794,7 @@ static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired
     const hadc_desired_t *prev, const char *reason, bool setup_phase)
 {
     char sig_new[6144], sig_old[6144];
-    char cmd[512], chain[80], san[64];
+    char cmd[512], san[64];
     bool was_active, is_active;
 
     demote_hold_signature(desired, sig_new, sizeof(sig_new));
@@ -2848,6 +2845,7 @@ static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired
     }
 
     if (desired->vip_hold_suppress) {
+        char chain[80];
         for (size_t i = 0; i < desired->n_cluster_ifaces; i++) {
             const hadc_cluster_if_t *ci = &desired->cluster_ifaces[i];
             if (!ci->n_addrs || !nft_iface_ok(ci->interface))
@@ -2904,9 +2902,9 @@ static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired
          * entering the fabric. The platform firewall must accept untracked
          * steered traffic in forward (ct state untracked accept). */
         {
-            const char *in_ifaces[1 + HADC_CLUSTER_IF_MAX + HADC_CLUSTER_IF_MAX];
-            size_t n_in = 0;
             if (m != 0) {
+                const char *in_ifaces[1 + HADC_CLUSTER_IF_MAX + HADC_CLUSTER_IF_MAX];
+                size_t n_in = 0;
                 if (ctx->conf.interface[0])
                     in_ifaces[n_in++] = ctx->conf.interface;
                 for (size_t i = 0; i < ctx->conf.cluster.n_ifaces && n_in < sizeof(in_ifaces) / sizeof(in_ifaces[0]); i++)

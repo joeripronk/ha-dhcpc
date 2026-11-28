@@ -85,7 +85,7 @@ ip netns exec "$NS_W" iptables -A FORWARD -s 172.16.202.0/24 -j DROP
 ip netns exec "$NS_W" iptables -A FORWARD -d 172.16.202.0/24 -j DROP
 ip netns exec "$NS_W" sysctl -qw net.ipv4.ip_forward=1
 ip netns exec "$NS_W" sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 2>/dev/null || true
-for i in $(ip -n "$NS_W" -o link show | awk -F': ' '{print $2}' | cut -d@ -f1); do ip netns exec "$NS_W" sysctl -qw net.ipv4.conf.$i.rp_filter=0 2>/dev/null || true; done
+for i in $(ip -n "$NS_W" -o link show | awk -F': ' '{print $2}' | cut -d@ -f1); do ip netns exec "$NS_W" sysctl -qw "net.ipv4.conf.$i.rp_filter=0" 2>/dev/null || true; done
 
 for r in "$NS_RA" "$NS_RB"; do
   ip netns exec "$r" sysctl -qw net.ipv4.ip_forward=1
@@ -166,7 +166,11 @@ promote_with_ct(){
   if [ -s "$OUT/ct-save.txt" ]; then
     ip netns exec "$NS_RB" conntrack -R < "$OUT/ct-save.txt" 2>/dev/null || (
       set -f
-      while read -r line; do [ -n "$line" ] && ip netns exec "$NS_RB" conntrack -I $line 2>/dev/null || true; done < "$OUT/ct-save.txt"
+      while read -r line; do
+        [ -n "$line" ] || continue
+        read -r -a ct_args <<<"$line"
+        ip netns exec "$NS_RB" conntrack -I "${ct_args[@]}" 2>/dev/null || true
+      done < "$OUT/ct-save.txt"
     )
   fi
   ip netns exec "$NS_RB" conntrack -L -o extended 2>/dev/null | grep 3724 | tee "$OUT/ct-rb-post.txt" || true

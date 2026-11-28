@@ -68,7 +68,7 @@ static bool master_is_alive(hadc_ctx_t *ctx, const char *id);
 static void age_peers(hadc_ctx_t *ctx);
 static int send_json(hadc_ctx_t *ctx, const struct sockaddr_in *to, json_t *msg);
 static void log_refusal_once(hadc_log_level_t level, const char *msg);
-static bool quorum_closure_ok(hadc_ctx_t *ctx);
+static bool quorum_closure_ok(const hadc_ctx_t *ctx);
 
 static void udp_ready(hadc_ctx_t *ctx, int fd);
 
@@ -979,7 +979,7 @@ static void slave_adopt_and_ack(hadc_ctx_t *ctx, const hadc_msg_t *msg, json_t *
 static void udp_ready(hadc_ctx_t *ctx, int fd)
 {
     char buf[65536]; /* one datagram carries a whole shared document (cap 16 KiB) */
-    struct sockaddr_in from;
+    struct sockaddr_in from = {0};
     socklen_t fromlen = sizeof(from);
     ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &fromlen);
     if (n <= 0)
@@ -1130,9 +1130,9 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
             hadc_info("sync: %s from %s version=%llu (ignored: role/master mismatch)", msg.type,
                       msg.origin, (unsigned long long)msg.lease_version);
     } else if (!strcmp(msg.type, HADC_MSG_APPLY_ACK)) {
-        hadc_peer_t *p = peer_entry(ctx, msg.origin);
-        if (p && msg.acked_version >= p->acked_version)
-            p->acked_version = msg.acked_version;
+        hadc_peer_t *ap = peer_entry(ctx, msg.origin);
+        if (ap && msg.acked_version >= ap->acked_version)
+            ap->acked_version = msg.acked_version;
         hadc_info("sync: apply-ack from %s acked_version=%llu", msg.origin,
                   (unsigned long long)msg.acked_version);
     } else if (!strcmp(msg.type, HADC_MSG_FULL_STATE_REQ)) {
@@ -1258,9 +1258,9 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
         else
             hadc_info("conf: conf_req from %s ignored (we are not the master)", msg.origin);
     } else if (!strcmp(msg.type, HADC_MSG_CONF_ACK)) {
-        hadc_peer_t *p = peer_entry(ctx, msg.origin);
-        if (p)
-            snprintf(p->conf_sha256, sizeof(p->conf_sha256), "%s", msg.conf_sha256);
+        hadc_peer_t *cp = peer_entry(ctx, msg.origin);
+        if (cp)
+            snprintf(cp->conf_sha256, sizeof(cp->conf_sha256), "%s", msg.conf_sha256);
         hadc_info("conf: %s acked shared document %s", msg.origin, msg.conf_sha256);
     } else {
         hadc_warn("sync: unknown message type '%s' from %s", msg.type, msg.origin);
@@ -1384,7 +1384,7 @@ static bool master_is_alive(hadc_ctx_t *ctx, const char *id)
         return false;
     if (!strcmp(id, ctx->conf.self))
         return true;
-    hadc_peer_t *p = peer_entry(ctx, id);
+    const hadc_peer_t *p = peer_entry(ctx, id);
     return p && p->alive;
 }
 
@@ -1403,7 +1403,7 @@ static bool beats(const hadc_member_t *a, const char *b_id, int b_prio)
  * witness: the same node can sit in two "majorities", so another side may hold
  * the role and promotion must not fire. A heard peer with no reported bitmap
  * (legacy sender) makes the closure unprovable and blocks promotion. */
-static bool quorum_closure_ok(hadc_ctx_t *ctx)
+static bool quorum_closure_ok(const hadc_ctx_t *ctx)
 {
     int self_idx = member_index(ctx, ctx->conf.self);
     uint64_t view = self_idx >= 0 ? (1ULL << (uint64_t)self_idx) : 0;
@@ -1434,7 +1434,7 @@ static const hadc_member_t *election_winner(hadc_ctx_t *ctx)
         bool live = !strcmp(m->id, ctx->conf.self);
 
         if (!live) {
-            hadc_peer_t *p = peer_entry(ctx, m->id);
+            const hadc_peer_t *p = peer_entry(ctx, m->id);
             live = p && p->alive;
         }
         if (!live)
@@ -1466,7 +1466,6 @@ static const hadc_member_t *best_alive(hadc_ctx_t *ctx, bool include_self)
  * quorum, and this node is the highest-priority live member. */
 static void failover_check(hadc_ctx_t *ctx)
 {
-    static uint64_t last_alarm_ms;
     uint64_t now = (uint64_t)hadc_now_ms();
     uint32_t deadline = ctx->conf.cluster.election_deadline_ms;
     const hadc_member_t *winner;
@@ -1497,6 +1496,7 @@ static void failover_check(hadc_ctx_t *ctx)
 
     if (ctx->conf.cluster.quorum == HADC_QUORUM_MAJORITY) {
         if (alive_members(ctx) * 2 <= ctx->conf.n_members) {
+            static uint64_t last_alarm_ms;
             if (now - last_alarm_ms >= deadline) {
                 last_alarm_ms = now;
                 hadc_warn("ALARM: master %s is down but only %zu/%zu members are alive; "
@@ -1580,7 +1580,7 @@ static void preempt_check(hadc_ctx_t *ctx)
     cur = member_by_id(ctx, ctx->conf.designated_master);
     if (!cur)
         return;
-    hadc_peer_t *p = peer_entry(ctx, ctx->conf.designated_master);
+    const hadc_peer_t *p = peer_entry(ctx, ctx->conf.designated_master);
     if (!p || !p->alive || strcmp(p->master_view, cur->id) || !(strcmp(p->role_view, "master")==0 || strcmp(p->role_view, "promoting")==0))
         return; /* not alive-and-asserting: the election's job */
     for (size_t i = 0; i < ctx->conf.n_members; i++)
@@ -1591,7 +1591,7 @@ static void preempt_check(hadc_ctx_t *ctx)
     /* Preemption demotes the current master via role propagation, but only
      * attempt it once every other live peer is already a confirmed slave. */
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        hadc_peer_t *pp = &ctx->peers[i];
+        const hadc_peer_t *pp = &ctx->peers[i];
         if (!strcmp(ctx->conf.members[i].id, ctx->conf.self) ||
             !strcmp(ctx->conf.members[i].id, cur->id))
             continue;
@@ -1735,7 +1735,7 @@ void hadc_cluster_elect_check(hadc_ctx_t *ctx)
 
     all_alive = true;
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        hadc_peer_t *p;
+        const hadc_peer_t *p;
         if (!strcmp(ctx->conf.members[i].id, ctx->conf.self))
             continue;
         p = peer_entry(ctx, ctx->conf.members[i].id);
@@ -1752,7 +1752,7 @@ void hadc_cluster_elect_check(hadc_ctx_t *ctx)
     wprio = ctx->conf.priority;
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         const hadc_member_t *m = &ctx->conf.members[i];
-        hadc_peer_t *p;
+        const hadc_peer_t *p;
         if (!strcmp(m->id, ctx->conf.self))
             continue;
         p = peer_entry(ctx, m->id);
@@ -1770,7 +1770,7 @@ void hadc_cluster_elect_check(hadc_ctx_t *ctx)
      * live peer is confirmed demoted (slave); a live claimant is followed
      * instead and unknown/non-slave roles mean demotion is not yet confirmed. */
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        hadc_peer_t *p;
+        const hadc_peer_t *p;
         if (!strcmp(ctx->conf.members[i].id, ctx->conf.self))
             continue;
         p = peer_entry(ctx, ctx->conf.members[i].id);
@@ -1848,7 +1848,7 @@ static bool cluster_all_others_demoted(hadc_ctx_t *ctx)
         return true;
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         const hadc_member_t *m = &ctx->conf.members[i];
-        hadc_peer_t *p;
+        const hadc_peer_t *p;
 
         if (!strcmp(m->id, ctx->conf.self))
             continue;
@@ -2020,7 +2020,7 @@ int hadc_cluster_send_takeover_prep(hadc_ctx_t *ctx)
     const hadc_member_t *m = member_by_id(ctx, ctx->takeover_from);
     if (!m)
         return -1;
-    hadc_peer_t *p = peer_entry(ctx, m->id);
+    const hadc_peer_t *p = peer_entry(ctx, m->id);
     if (!p || !p->alive)
         return -1;
     json_t *msg = build_msg(ctx, HADC_MSG_TAKEOVER_PREP, 0);
@@ -2086,7 +2086,7 @@ static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
         int64_t offset_ms;
         bool claims_master;
         uint64_t seen_ms;
-    } seen[HADC_MEMBERS_MAX];
+    } seen[HADC_MEMBERS_MAX] = {0};
     size_t n_seen = 0;
 
     size_t others = 0;
@@ -2157,10 +2157,11 @@ static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
         for (; j < n_seen; j++)
             if (!strcmp(seen[j].id, msg.origin))
                 break;
-        if (j == n_seen && n_seen < HADC_MEMBERS_MAX)
+        if (j == n_seen) {
+            if (n_seen >= HADC_MEMBERS_MAX)
+                continue;
             n_seen++;
-        if (j == n_seen)
-            continue;
+        }
         snprintf(seen[j].id, sizeof(seen[j].id), "%s", msg.origin);
         seen[j].offset_ms = offset;
         seen[j].claims_master = !strcmp(msg.master_id, msg.origin);

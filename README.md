@@ -71,7 +71,7 @@ The project is configured in `sonar-project.properties` as `ha-dhcpc` on `https:
 ./sonar/scan.sh              # extra -Dsonar.* arguments are forwarded
 ```
 
-The wrapper regenerates `compile_commands.json` with `bear -- make -B` (set `SONAR_SKIP_BEAR=1` to reuse), then runs cppcheck (plus its Y2038 addon), GCC `-fanalyzer`, clang-tidy, flawfinder (high-risk findings only), and shellcheck. Reports are converted to SonarQube generic issues in `sonar/reports/` (gitignored), one external engine per tool. clang-tidy checks are curated in `.clang-tidy`; MISRA is deliberately excluded because it produces thousands of low-value findings.
+The wrapper regenerates `compile_commands.json` with `bear -- make -B` (set `SONAR_SKIP_BEAR=1` to reuse), then runs cppcheck, GCC `-fanalyzer`, clang-tidy, flawfinder (high-risk findings only), and shellcheck. Reports are converted to SonarQube generic issues in `sonar/reports/` (gitignored), one external engine per tool. clang-tidy checks are curated in `.clang-tidy`; MISRA is deliberately excluded because it produces thousands of low-value findings. The cppcheck Y2038 addon is not run: targets are 64-bit only, so its 32-bit `time_t` warnings are noise. Flawfinder rules FF1017/FF1019/FF1030/FF1044 are filtered as verified false positives on this codebase.
 
 `sonar.joeri.nu` runs SonarQube Community Build, which has no CFamily analyzer: native C rules, complexity and coverage are therefore unavailable and all C findings come from external tools. Upgrading the server to Developer Edition would enable native C/C++ analysis via `sonar.cfamily.compile-commands=compile_commands.json`.
 

@@ -105,7 +105,7 @@ static int is_lease_reason(const char *reason)
 }
 
 static void adapter_on_reason(void *arg, const char *reason,
-                              struct client_lease *new_lease)
+                              const struct client_lease *new_lease)
 {
     hadc_ctx_t *ctx = arg;
 
@@ -190,7 +190,6 @@ void dhcp_core_fd_closed(int fd)
 
 int hadc_dhcpcore_start(hadc_ctx_t *ctx)
 {
-    char conf[HADC_PATH_MAX + 32];
     int fds[CORE_FDS_MAX];
     int nfds;
 
@@ -207,6 +206,7 @@ int hadc_dhcpcore_start(hadc_ctx_t *ctx)
     if (!g_core_dhcp_started) {
         /* Options the daemon's lease summary needs must be declared in the
          * core's config or ISC storage rules drop them from the lease. */
+        char conf[HADC_PATH_MAX + 32];
         size_t n = snprintf(conf, sizeof(conf),
                             "request subnet-mask, routers, domain-name-servers, "
                             "dhcp-server-identifier;\n");
@@ -413,9 +413,9 @@ int hadc_dhcpcore_force_renew(hadc_ctx_t *ctx)
     return 0;
 }
 
-int hadc_dhcpcore_write_lease_file(hadc_ctx_t *ctx, const hadc_lease_t *lease)
+int hadc_dhcpcore_write_lease_file(const hadc_ctx_t *ctx, const hadc_lease_t *lease)
 {
-    char path[HADC_PATH_MAX], tmp[HADC_PATH_MAX + 8], buf[64], buf2[64];
+    char path[HADC_PATH_MAX], tmp[HADC_PATH_MAX + 8], buf[64];
     FILE *f;
 
     if (lease->address.s_addr == 0)
@@ -438,6 +438,7 @@ int hadc_dhcpcore_write_lease_file(hadc_ctx_t *ctx, const hadc_lease_t *lease)
         fprintf(f, "  option routers %s;\n",
                 inet_ntop(AF_INET, &lease->gateway, buf, sizeof(buf)));
     if (lease->n_dns > 0) {
+        char buf2[64];
         fprintf(f, "  option domain-name-servers ");
         for (size_t i = 0; i < lease->n_dns; i++)
             fprintf(f, "%s%s", i ? ", " : "",
@@ -449,7 +450,7 @@ int hadc_dhcpcore_write_lease_file(hadc_ctx_t *ctx, const hadc_lease_t *lease)
                 inet_ntop(AF_INET, &lease->server_id, buf, sizeof(buf)));
     /* Same format the fork's write_client_lease produces (gmtime). */
     static const char *field[3] = { "renew", "rebind", "expire" };
-    long long at[3] = { lease->t1_at_utc, lease->t2_at_utc, lease->t3_at_utc };
+    const long long at[3] = { lease->t1_at_utc, lease->t2_at_utc, lease->t3_at_utc };
     for (int i = 0; i < 3; i++) {
         if (at[i] <= 0)
             continue;

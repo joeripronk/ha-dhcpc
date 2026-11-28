@@ -38,14 +38,16 @@ if [ "$BUILD" -eq 1 ]; then
 fi
 
 if [ -z "$APK" ]; then
-	APK=$(ls -t "$SDK_DEFAULT/bin/packages/aarch64_cortex-a53/base"/ha-dhcpc-*.apk 2>/dev/null | head -1)
+	APK=$(find "$SDK_DEFAULT/bin/packages/aarch64_cortex-a53/base" -maxdepth 1 \
+		-type f -name 'ha-dhcpc-*.apk' -printf '%T@ %p\n' 2>/dev/null |
+		sort -rn | head -n 1 | cut -d' ' -f2-)
 fi
 
 [ -n "$APK" ] && [ -f "$APK" ] || { echo "apk not found: ${APK:-none}" >&2; exit 1; }
 [ "$DRY_RUN" -eq 1 ] && dlabel=" (dry-run)" || dlabel=
 echo "deploying $(basename "$APK")$dlabel"
 
-MASTER=$(cluster_find_master $HOSTS || true)
+MASTER=$(cluster_find_master "$HOSTS" || true)
 GRACEFUL=0
 if [ -n "$MASTER" ]; then
 	echo "master: $MASTER"
@@ -92,12 +94,12 @@ if [ "$GRACEFUL" -eq 1 ]; then
 		if [ "$tries" -ge "$max_tries" ]; then
 			echo
 			echo "graceful-restart: timed out waiting for a single master after deploy; attempting disable on any host (window will expire automatically if that fails)" >&2
-			cluster_graceful_disable_any "$DRY_RUN" $HOSTS || true
+			cluster_graceful_disable_any "$DRY_RUN" "$HOSTS" || true
 			exit 1
 		fi
 		sleep 3
 		tries=$((tries + 1))
-		MASTER2=$(cluster_find_master $HOSTS 2>&1 | tail -n 1 || true)
+		MASTER2=$(cluster_find_master "$HOSTS" 2>&1 | tail -n 1 || true)
 		case "$MASTER2" in
 		""|*" "*|*"graceful-restart:"*|*"status:"*)
 			MASTER2=""
@@ -108,7 +110,7 @@ if [ "$GRACEFUL" -eq 1 ]; then
 	echo
 	if cluster_graceful_ctl "$MASTER2" disable "$DRY_RUN"; then
 		:
-	elif cluster_graceful_disable_any "$DRY_RUN" $HOSTS; then
+	elif cluster_graceful_disable_any "$DRY_RUN" "$HOSTS"; then
 		echo "graceful-restart: disabled via fallback host" >&2
 		FAILED_HOSTS="$FAILED_HOSTS graceful-disable"
 	else

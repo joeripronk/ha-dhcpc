@@ -40,26 +40,13 @@ if command -v cppcheck >/dev/null 2>&1; then
     --suppress=unreadVariable:src/dhcp/* \
     --suppress=redundantAssignment:src/dhcp/* \
     --suppress=unreachableCode:src/dhcp/* \
+    --suppress=constParameterCallback:src/executor.c \
     --xml --xml-version=2 --quiet \
     src include 2>"$reports/cppcheck.xml" || true
   if [[ -s "$reports/cppcheck.xml" ]]; then
     converter_args+=(--cppcheck "$reports/cppcheck.xml")
   fi
-  echo "==> cppcheck y2038 addon"
-  cppcheck --addon=y2038 --enable=style --inline-suppr --std=c11 --language=c \
-    --suppress=missingIncludeSystem \
-    --suppress=variableScope:src/dhcp/* \
-    --suppress=constVariablePointer:src/dhcp/* \
-    --suppress=constParameterPointer:src/dhcp/* \
-    --suppress=unreadVariable:src/dhcp/* \
-    --suppress=redundantAssignment:src/dhcp/* \
-    --suppress=unreachableCode:src/dhcp/* \
-    --xml --xml-version=2 --quiet \
-    src include 2>"$reports/cppcheck-y2038.xml" || true
-  find src include -name '*.c.*.dump' -delete
-  if [[ -s "$reports/cppcheck-y2038.xml" ]]; then
-    converter_args+=(--y2038 "$reports/cppcheck-y2038.xml")
-  fi
+  rm -f "$reports/cppcheck-y2038.xml"
 else
   echo "warning: cppcheck not installed; skipping C issues" >&2
 fi

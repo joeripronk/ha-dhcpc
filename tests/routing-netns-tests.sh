@@ -151,7 +151,7 @@ start_node "$NS1" "$STATE_BASE/$NS1" "$STATE_BASE/node1.log"
 start_node "$NS2" "$STATE_BASE/$NS2" "$STATE_BASE/node2.log"
 
 # wait for ctl sockets
-for i in $(seq 1 "$WAIT_SEC"); do
+for _ in $(seq 1 "$WAIT_SEC"); do
     [[ -S "$STATE_BASE/$NS1/ctl.sock" && -S "$STATE_BASE/$NS2/ctl.sock" ]] && break
     sleep 1
 done
@@ -226,7 +226,4 @@ tail -n 80 "$STATE_BASE/node2.log" 2>&1 || true
 
 log "result: $PASS passed, $FAIL failed"
 log "state/logs (cleaned after run): $STATE_BASE"
-if [[ "$FAIL" -ne 0 ]]; then
-    exit 1
-fi
-exit 0
+[[ "$FAIL" -eq 0 ]]

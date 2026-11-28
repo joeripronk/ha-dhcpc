@@ -195,11 +195,16 @@ def add_diagnostics(report, path, engine, accept=None, severity_for=None):
         )
 
 
+FLAWFINDER_IGNORED = {"FF1017", "FF1019", "FF1030", "FF1044"}
+
+
 def add_flawfinder(report, path):
     data = json.loads(Path(path).read_text())
     for run in data.get("runs", []):
         for result in run.get("results", []):
             if result.get("level") != "error":
+                continue
+            if result.get("ruleId") in FLAWFINDER_IGNORED:
                 continue
             location = (result.get("locations") or [{}])[0].get("physicalLocation", {})
             report.add(

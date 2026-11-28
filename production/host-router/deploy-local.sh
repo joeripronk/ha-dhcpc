@@ -34,12 +34,10 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 changed=0
-for f in ha-dhcpc.conf; do
-	if [ ! -f "$CONF_DIR/$f" ] || ! cmp -s "$SRC_DIR/$f" "$CONF_DIR/$f"; then
-		changed=1
-		run "install -m 640 $SRC_DIR/$f $CONF_DIR/$f"
-	fi
-done
+if [ ! -f "$CONF_DIR/ha-dhcpc.conf" ] || ! cmp -s "$SRC_DIR/ha-dhcpc.conf" "$CONF_DIR/ha-dhcpc.conf"; then
+	changed=1
+	run "install -m 640 $SRC_DIR/ha-dhcpc.conf $CONF_DIR/ha-dhcpc.conf"
+fi
 # the local overlay is optional now (self defaults to the hostname and
 # priority comes from the members list); this node has nothing per-node to say.
 if [ -f "$CONF_DIR/ha-dhcpc-local.conf" ]; then

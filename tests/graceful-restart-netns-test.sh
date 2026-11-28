@@ -98,37 +98,80 @@ status() {
 start "$NS1" "$STATE/n1" "$STATE/n1.log"
 start "$NS2" "$STATE/n2" "$STATE/n2.log"
 sleep 18
-S1=$(status "$NS1" "$STATE/n1"); S2=$(status "$NS2" "$STATE/n2")
+S1=$(status "$NS1" "$STATE/n1")
 NBR1=$(printf %s "$S1" | grep -oP '"neighbors_2way":\d+' | head -1)
-[[ "$NBR1" == *:[1-9]* ]] && pass "adjacency before restart ($NBR1)" || fail "no adjacency before restart ($NBR1)"
-python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("ospf_self_lsas") else 1)' \
-    "$STATE/n1/state.json" && pass "self LSAs persisted at origination" || fail "self LSAs not persisted at origination"
+if [[ "$NBR1" == *:[1-9]* ]]; then
+  pass "adjacency before restart ($NBR1)"
+else
+  fail "no adjacency before restart ($NBR1)"
+fi
+if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("ospf_self_lsas") else 1)' \
+    "$STATE/n1/state.json"; then
+  pass "self LSAs persisted at origination"
+else
+  fail "self LSAs not persisted at origination"
+fi
 
 kill -TERM "${PIDS[0]}"
-for i in $(seq 1 12); do kill -0 "${PIDS[0]}" 2>/dev/null || break; sleep 1; done
+for _ in $(seq 1 12); do kill -0 "${PIDS[0]}" 2>/dev/null || break; sleep 1; done
 if kill -0 "${PIDS[0]}" 2>/dev/null; then fail "node1 did not exit on SIGTERM"; else pass "node1 exited on SIGTERM"; fi
-grep -q 'enabling graceful restart before shutdown' "$STATE/n1.log" && pass "node1 enabled graceful on signal" || fail "node1 did not enable graceful"
-grep -q 'graceful restart active, shutting down without handoff/teardown' "$STATE/n1.log" && pass "node1 skipped handoff/teardown" || fail "node1 did handoff/teardown"
+if grep -q 'enabling graceful restart before shutdown' "$STATE/n1.log"; then
+  pass "node1 enabled graceful on signal"
+else
+  fail "node1 did not enable graceful"
+fi
+if grep -q 'graceful restart active, shutting down without handoff/teardown' "$STATE/n1.log"; then
+  pass "node1 skipped handoff/teardown"
+else
+  fail "node1 did handoff/teardown"
+fi
 sleep 4
 S2b=$(status "$NS2" "$STATE/n2")
-printf %s "$S2b" | grep -q '"graceful_restart":{"active":true' && pass "peer sees graceful active" || fail "peer does not see graceful"
-printf %s "$S2b" | grep -q '"role":"slave"' && pass "peer did not take over" || fail "peer changed role"
+if printf %s "$S2b" | grep -q '"graceful_restart":{"active":true'; then
+  pass "peer sees graceful active"
+else
+  fail "peer does not see graceful"
+fi
+if printf %s "$S2b" | grep -q '"role":"slave"'; then
+  pass "peer did not take over"
+else
+  fail "peer changed role"
+fi
 
 start "$NS1" "$STATE/n1" "$STATE/n1-restart.log"
 sleep 14
 S1b=$(status "$NS1" "$STATE/n1")
-printf %s "$S1b" | grep -q '"graceful_restart":{"active":true' && pass "graceful survives restart" || fail "graceful lost on restart"
-printf %s "$S1b" | grep -q '"neighbors_2way":1' && pass "adjacency restored after restart" || fail "adjacency not restored"
-printf %s "$S1b" | grep -q '"lsdb_self":[1-9]' && pass "self LSAs restored" || fail "self LSAs missing"
+if printf %s "$S1b" | grep -q '"graceful_restart":{"active":true'; then
+  pass "graceful survives restart"
+else
+  fail "graceful lost on restart"
+fi
+if printf %s "$S1b" | grep -q '"neighbors_2way":1'; then
+  pass "adjacency restored after restart"
+else
+  fail "adjacency not restored"
+fi
+if printf %s "$S1b" | grep -q '"lsdb_self":[1-9]'; then
+  pass "self LSAs restored"
+else
+  fail "self LSAs missing"
+fi
 
 ip netns exec "$NS1" "$BIN" --conf "$STATE/n1/ha-dhcpc.conf" \
     --local-conf "$STATE/n1/ha-dhcpc-local.conf" ctl graceful-restart disable >/dev/null 2>&1 || true
 kill -TERM "${PIDS[1]}"
-for i in $(seq 1 12); do kill -0 "${PIDS[1]}" 2>/dev/null || break; sleep 1; done
+for _ in $(seq 1 12); do kill -0 "${PIDS[1]}" 2>/dev/null || break; sleep 1; done
 S1c=$(status "$NS1" "$STATE/n1")
-printf %s "$S1c" | grep -q '"graceful_restart":{"active":false' && pass "slave restart did not arm graceful" || fail "slave restart armed graceful"
-printf %s "$S1c" | grep -q '"role":"master"' && pass "master unchanged by slave restart" || fail "master changed by slave restart"
+if printf %s "$S1c" | grep -q '"graceful_restart":{"active":false'; then
+  pass "slave restart did not arm graceful"
+else
+  fail "slave restart armed graceful"
+fi
+if printf %s "$S1c" | grep -q '"role":"master"'; then
+  pass "master unchanged by slave restart"
+else
+  fail "master changed by slave restart"
+fi
 
 printf 'result: %s passed, %s failed\n' "$PASS" "$FAIL"
-[[ "$FAIL" -eq 0 ]] || exit 1
-exit 0
+[[ "$FAIL" -eq 0 ]]

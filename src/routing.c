@@ -238,13 +238,13 @@ static int rtmsg_send(int type, unsigned flags, struct in_addr prefix, unsigned 
     req.rt.rtm_scope = RT_SCOPE_UNIVERSE;
     req.rt.rtm_type = RTN_UNICAST;
 
-    struct rtattr *rta = (struct rtattr *)(((char *)&req) + req.nh.nlmsg_len);
+    struct rtattr *rta = (struct rtattr *)req.buf;
     rta->rta_type = RTA_DST;
     rta->rta_len = RTA_LENGTH(4);
     memcpy(RTA_DATA(rta), &prefix.s_addr, 4);
     req.nh.nlmsg_len += RTA_SPACE(4);
 
-    rta = (struct rtattr *)(((char *)&req) + req.nh.nlmsg_len);
+    rta = (struct rtattr *)((char *)rta + RTA_SPACE(4));
     rta->rta_type = RTA_GATEWAY;
     rta->rta_len = RTA_LENGTH(4);
     memcpy(RTA_DATA(rta), &nexthop.s_addr, 4);
@@ -263,7 +263,7 @@ static int rtmsg_send(int type, unsigned flags, struct in_addr prefix, unsigned 
         if (n >= (ssize_t)sizeof(struct nlmsghdr)) {
             struct nlmsghdr *nh = (struct nlmsghdr *)ack;
             if (nh->nlmsg_type == NLMSG_ERROR) {
-                struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(nh);
+                const struct nlmsgerr *e = (const struct nlmsgerr *)NLMSG_DATA(nh);
                 if (e->error < 0)
                     rc = e->error;
             }
@@ -477,7 +477,7 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
             char p[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &todo[j].prefix, p, sizeof(p));
             inet_ntop(AF_INET, &todo[j].nexthop, gw, sizeof(gw));
-            hadc_dbg("routing: failed to install learned route %s/%u via %s: %s", p, todo[j].prefixlen, gw, strerror(-rc > 0 ? -rc : errno));
+            hadc_dbg("routing: failed to install learned route %s/%u via %s: %s", p, todo[j].prefixlen, gw, strerror(-rc));
             continue;
         }
         g_rs.installed[g_rs.n_installed++] = todo[j];
@@ -530,7 +530,7 @@ static void backend_apply(hadc_ctx_t *ctx, bool want_pub, bool want_def,
     backend_apply_local(ctx, want_pub, want_def, prev_bgw, reason);
 }
 
-static void select_backup_gateway(hadc_ctx_t *ctx)
+static void select_backup_gateway(const hadc_ctx_t *ctx)
 {
     struct in_addr chosen = {0};
     const char *scope = "none";
@@ -891,7 +891,7 @@ json_t *hadc_routing_status(hadc_ctx_t *ctx)
     }
     json_object_set_new(o, "enabled", json_boolean(ctx->conf.routing.enabled));
     {
-        const char *pub_mode = "off", *def_mode = "off";
+        const char *pub_mode, *def_mode;
         switch (ctx->conf.routing.advertise.public_ip32) {
         case HADC_ADV_PUB_ALWAYS: pub_mode = "always"; break;
         case HADC_ADV_PUB_MASTER: pub_mode = "on"; break;

@@ -120,7 +120,7 @@ struct interface_info	*ifi;
 
 /* ha-dhcpc integration state (see dhcpd.h integration API). */
 static void (*core_on_reason)(void *arg, const char *reason,
-    struct client_lease *new_lease);
+    const struct client_lease *new_lease);
 static void *core_on_arg;
 static int core_retention;
 static int core_retention_rediscover;
@@ -289,7 +289,7 @@ routehandler(struct protocol *p __unused)
 
 void
 dhcp_core_set_hooks(void (*on_reason)(void *arg, const char *reason,
-    struct client_lease *new_lease), void *arg)
+    const struct client_lease *new_lease), void *arg)
 {
 	core_on_reason = on_reason;
 	core_on_arg = arg;

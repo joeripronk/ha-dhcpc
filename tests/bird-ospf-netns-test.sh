@@ -221,5 +221,4 @@ log "--- bird log tail ---"; tail -n 40 "$STATE_BASE/bird.log" 2>&1 || true
 
 log "result: $PASS passed, $FAIL failed"
 log "state/logs (cleaned after run): $STATE_BASE"
-[[ "$FAIL" -eq 0 ]] || exit 1
-exit 0
+[[ "$FAIL" -eq 0 ]]

@@ -73,7 +73,7 @@ master_of_view() { host_status "$1" | json_str master; }
 
 # Auto-discover current master
 echo "discovering master from hosts: $ALL_HOSTS"
-CURRENT_MASTER=$(cluster_find_master $ALL_HOSTS 2>/dev/null || true)
+CURRENT_MASTER=$(cluster_find_master "$ALL_HOSTS" 2>/dev/null || true)
 if [ -z "$CURRENT_MASTER" ]; then
 	echo "error: could not auto-discover a single master (check cluster status/reachability)" >&2
 	exit 1
@@ -538,8 +538,7 @@ fi
 
 if [ "$ok" -eq 1 ]; then
 	echo "RESULT: PASS (failover $CURRENT_MASTER -> $TARGET, port $PORT)"
-	exit 0
 else
 	echo "RESULT: FAIL (failover $CURRENT_MASTER -> $TARGET, port $PORT)" >&2
-	exit 1
 fi
+[ "$ok" -eq 1 ]

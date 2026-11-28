@@ -80,7 +80,7 @@ ct_tuples() {
 
 # Auto-discover current master
 echo "discovering master from hosts: $ALL_HOSTS"
-CURRENT_MASTER=$(cluster_find_master $ALL_HOSTS 2>/dev/null || true)
+CURRENT_MASTER=$(cluster_find_master "$ALL_HOSTS" 2>/dev/null || true)
 if [ -z "$CURRENT_MASTER" ]; then
 	echo "error: could not auto-discover a single master (check cluster status/reachability)" >&2
 	exit 1
@@ -382,7 +382,7 @@ deadline=$(( $(date +%s) + TIMEOUT ))
 NEW_MASTER=""
 converged=0
 while [ "$(date +%s)" -le "$deadline" ]; do
-	m=$(cluster_find_master $ALL_HOSTS 2>/dev/null || true)
+	m=$(cluster_find_master "$ALL_HOSTS" 2>/dev/null || true)
 	if [ -n "$m" ] && [ "$m" != "$CURRENT_MASTER" ]; then
 		r_old=$(role_of "$CURRENT_MASTER" 2>/dev/null || true)
 		if [ "$r_old" = "slave" ]; then
@@ -541,8 +541,7 @@ fi
 
 if [ "$ok" -eq 1 ]; then
 	echo "RESULT: PASS (reboot $CURRENT_MASTER -> new master $NEW_MASTER, port $PORT)"
-	exit 0
 else
 	echo "RESULT: FAIL (reboot $CURRENT_MASTER -> new master $NEW_MASTER, port $PORT)" >&2
-	exit 1
 fi
+[ "$ok" -eq 1 ]

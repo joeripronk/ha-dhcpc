@@ -452,7 +452,7 @@ void parse_reject_statement(FILE *, struct client_config *);
  * reasons, NULL otherwise.
  */
 void dhcp_core_set_hooks(void (*on_reason)(void *arg, const char *reason,
-    struct client_lease *new_lease), void *arg);
+    const struct client_lease *new_lease), void *arg);
 void dhcp_core_set_conf_text(const char *conf_text);
 void dhcp_core_add_requested_option(unsigned num);
 void dhcp_core_set_retention(int enabled, int rediscover, long backoff_min_s,

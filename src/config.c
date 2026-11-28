@@ -67,9 +67,6 @@ static int g_yaml_parse_depth;
 
 static json_t *parse_node_inner(yaml_document_t *doc, yaml_node_t *n)
 {
-    yaml_node_pair_t *pair;
-    yaml_node_item_t *item;
-
     if (!n)
         return json_null();
     switch (n->type) {
@@ -77,7 +74,8 @@ static json_t *parse_node_inner(yaml_document_t *doc, yaml_node_t *n)
         return parse_scalar(n);
     case YAML_SEQUENCE_NODE: {
         json_t *arr = json_array();
-        for (item = n->data.sequence.items.start; item < n->data.sequence.items.top; item++) {
+        for (yaml_node_item_t *item = n->data.sequence.items.start;
+             item < n->data.sequence.items.top; item++) {
             yaml_node_t *child = yaml_document_get_node(doc, *item);
             json_array_append_new(arr, parse_node(doc, child));
         }
@@ -85,7 +83,8 @@ static json_t *parse_node_inner(yaml_document_t *doc, yaml_node_t *n)
     }
     case YAML_MAPPING_NODE: {
         json_t *obj = json_object();
-        for (pair = n->data.mapping.pairs.start; pair < n->data.mapping.pairs.top; pair++) {
+        for (yaml_node_pair_t *pair = n->data.mapping.pairs.start;
+             pair < n->data.mapping.pairs.top; pair++) {
             yaml_node_t *k = yaml_document_get_node(doc, pair->key);
             yaml_node_t *v = yaml_document_get_node(doc, pair->value);
             if (k->type != YAML_SCALAR_NODE)
@@ -181,7 +180,12 @@ int hadc_config_read_bytes(const char *path, size_t max_bytes, char **out,
         fclose(f);
         return -1;
     }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        snprintf(err, errlen, "%s: rewind failed: %s", path, strerror(errno));
+        free(buf);
+        fclose(f);
+        return -1;
+    }
     if (size > 0 && fread(buf, (size_t)size, 1, f) != 1) {
         snprintf(err, errlen, "%s: read failed: %s", path, strerror(errno));
         free(buf);
@@ -234,7 +238,8 @@ int hadc_config_write_text(const char *path, const char *text,
         unlink(tmp);
         return -1;
     }
-    if (hadc_config_sha256_bytes(bytes, len, check) != 0 || strcmp(check, sha256) != 0) {
+    hadc_config_sha256_bytes(bytes, len, check);
+    if (strcmp(check, sha256) != 0) {
         snprintf(err, errlen, "config: %s digest mismatch after write (wanted %s, file is %s)",
                  tmp, sha256, check);
         free(bytes);
@@ -474,12 +479,7 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
 
     snprintf(out->base_path, HADC_PATH_MAX, "%s", base_path);
     snprintf(out->local_path, HADC_PATH_MAX, "%s", local_path ? local_path : "");
-    if (hadc_config_sha256_bytes(bytes, byteslen, out->sha256) != 0) {
-        snprintf(err, errlen, "config: digest failed");
-        json_decref(root);
-        free(bytes);
-        return -1;
-    }
+    hadc_config_sha256_bytes(bytes, byteslen, out->sha256);
     free(bytes);
 
     /* identity: per-node (the local overlay is where these usually live);
@@ -959,40 +959,40 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
     {
         json_t *s = json_object_get(root, "signal");
         if (s) {
-            json_t *v;
+            json_t *sv;
             if (!json_is_object(s)) {
                 snprintf(err, errlen, "config: signal must be a mapping");
                 goto derr;
             }
-            v = json_object_get(s, "sigterm_action");
-            if (v && !json_is_null(v)) {
-                if (!json_is_string(v)) {
+            sv = json_object_get(s, "sigterm_action");
+            if (sv && !json_is_null(sv)) {
+                if (!json_is_string(sv)) {
                     snprintf(err, errlen, "config: signal.sigterm_action must be a string");
                     goto derr;
                 }
-                const char *a = json_string_value(v);
-                if (!strcmp(a, "now"))
+                const char *action = json_string_value(sv);
+                if (!strcmp(action, "now"))
                     out->signal.sigterm_action = HADC_SHUTDOWN_NOW;
-                else if (!strcmp(a, "handoff"))
+                else if (!strcmp(action, "handoff"))
                     out->signal.sigterm_action = HADC_SHUTDOWN_HANDOFF;
                 else {
-                    snprintf(err, errlen, "config: unknown signal.sigterm_action %s", a);
+                    snprintf(err, errlen, "config: unknown signal.sigterm_action %s", action);
                     goto derr;
                 }
             }
-            v = json_object_get(s, "sigint_action");
-            if (v && !json_is_null(v)) {
-                if (!json_is_string(v)) {
+            sv = json_object_get(s, "sigint_action");
+            if (sv && !json_is_null(sv)) {
+                if (!json_is_string(sv)) {
                     snprintf(err, errlen, "config: signal.sigint_action must be a string");
                     goto derr;
                 }
-                const char *a = json_string_value(v);
-                if (!strcmp(a, "now"))
+                const char *action = json_string_value(sv);
+                if (!strcmp(action, "now"))
                     out->signal.sigint_action = HADC_SHUTDOWN_NOW;
-                else if (!strcmp(a, "handoff"))
+                else if (!strcmp(action, "handoff"))
                     out->signal.sigint_action = HADC_SHUTDOWN_HANDOFF;
                 else {
-                    snprintf(err, errlen, "config: unknown signal.sigint_action %s", a);
+                    snprintf(err, errlen, "config: unknown signal.sigint_action %s", action);
                     goto derr;
                 }
             }
@@ -1083,12 +1083,12 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                 }
                 if (get_bool(ra, "vip_subnets", &out->routing.advertise.vip_subnets, false)) goto derr;
                 {
-                    json_t *dr = json_object_get(ra, "default_route");
-                    if (dr) {
-                        if (json_is_boolean(dr)) {
-                            out->routing.advertise.default_route = json_is_true(dr) ? HADC_ADV_DEF_MASTER : HADC_ADV_DEF_OFF;
-                        } else if (json_is_string(dr)) {
-                            const char *s = json_string_value(dr);
+                    json_t *dr_v = json_object_get(ra, "default_route");
+                    if (dr_v) {
+                        if (json_is_boolean(dr_v)) {
+                            out->routing.advertise.default_route = json_is_true(dr_v) ? HADC_ADV_DEF_MASTER : HADC_ADV_DEF_OFF;
+                        } else if (json_is_string(dr_v)) {
+                            const char *s = json_string_value(dr_v);
                             if (!strcmp(s, "always"))
                                 out->routing.advertise.default_route = HADC_ADV_DEF_ALWAYS;
                             else if (!strcmp(s, "on") || !strcmp(s, "true") || !strcmp(s, "master"))
@@ -1163,12 +1163,12 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                     snprintf(err, errlen, "config: ospf.hello_interval_s must be an integer");
                     goto derr;
                 }
-                json_int_t v = json_integer_value(hi);
-                if (v < 1 || v > 3600) {
+                json_int_t iv = json_integer_value(hi);
+                if (iv < 1 || iv > 3600) {
                     snprintf(err, errlen, "config: ospf.hello_interval_s out of range");
                     goto derr;
                 }
-                out->ospf.hello_interval_s = (int)v;
+                out->ospf.hello_interval_s = (int)iv;
             }
             json_t *di = json_object_get(o, "dead_interval_s");
             if (!di || json_is_null(di))
@@ -1178,12 +1178,12 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                     snprintf(err, errlen, "config: ospf.dead_interval_s must be an integer");
                     goto derr;
                 }
-                json_int_t v = json_integer_value(di);
-                if (v < 1 || v > 86400) {
+                json_int_t iv = json_integer_value(di);
+                if (iv < 1 || iv > 86400) {
                     snprintf(err, errlen, "config: ospf.dead_interval_s out of range");
                     goto derr;
                 }
-                out->ospf.dead_interval_s = (int)v;
+                out->ospf.dead_interval_s = (int)iv;
             }
             json_t *gp = json_object_get(o, "grace_period_s");
             if (gp && !json_is_null(gp)) {
@@ -1191,12 +1191,12 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                     snprintf(err, errlen, "config: ospf.grace_period_s must be an integer");
                     goto derr;
                 }
-                json_int_t v = json_integer_value(gp);
-                if (v < 0 || v > 86400) {
+                json_int_t iv = json_integer_value(gp);
+                if (iv < 0 || iv > 86400) {
                     snprintf(err, errlen, "config: ospf.grace_period_s out of range");
                     goto derr;
                 }
-                out->ospf.grace_period_s = (int)v;
+                out->ospf.grace_period_s = (int)iv;
             }
             json_t *au = json_object_get(o, "auth");
             if (au && !json_is_null(au)) {
@@ -1435,9 +1435,9 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
     else if (lf[0] == '/')
         snprintf(out->lease_file, HADC_PATH_MAX, "%s", lf);
     else {
-        char dir[HADC_PATH_MAX];
         char *slash = strrchr(out->base_path, '/');
         if (slash) {
+            char dir[HADC_PATH_MAX];
             *slash = '\0';
             snprintf(dir, sizeof(dir), "%s", out->base_path);
             *slash = '/';
@@ -1487,7 +1487,7 @@ int hadc_config_identity_check(const hadc_conf_t *conf, char *err, size_t errlen
         snprintf(err, errlen, "config: identity: getifaddrs failed: %s", strerror(errno));
         return -1;
     }
-    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+    for (const struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
             continue;
         const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;

@@ -333,7 +333,7 @@ static bool is_loopback_ipv4(uint32_t be_addr)
     return (h & 0xff000000u) == 0x7f000000u;
 }
 
-static bool classify_non_local(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t *e, const char **reason)
+static bool classify_non_local(const struct hadc_conntrack *ct, const hadc_ct_entry_v1_t *e, const char **reason)
 {
     if (e->family != AF_INET || e->addr_len != 4) {
         if (reason) *reason = "non_ipv4";
@@ -413,7 +413,7 @@ static void refresh_owned_addrs_getifaddrs(struct hadc_conntrack *ct, hadc_ctx_t
     rebuild_owned_base_locked(ct, ctx);
     struct ifaddrs *ifas = NULL;
     if (getifaddrs(&ifas) == 0) {
-        for (struct ifaddrs *ifa = ifas; ifa && ct->n_owned < HADC_CT_MAX_OWNED; ifa = ifa->ifa_next) {
+        for (const struct ifaddrs *ifa = ifas; ifa && ct->n_owned < HADC_CT_MAX_OWNED; ifa = ifa->ifa_next) {
             if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
                 continue;
             if (!is_managed_ifname(ct, ctx, ifa->ifa_name))
@@ -533,7 +533,7 @@ static struct nlattr *nla_find(struct nlattr *head, int len, int type)
     }
     return NULL;
 }
-static uint32_t nla_get_u32(struct nlattr *n)
+static uint32_t nla_get_u32(const struct nlattr *n)
 {
     uint32_t v = 0;
     if (n && HADC_NLA_DATALEN(n) >= 4)
@@ -541,7 +541,7 @@ static uint32_t nla_get_u32(struct nlattr *n)
     return v;
 }
 
-static uint16_t nla_get_u16(struct nlattr *n)
+static uint16_t nla_get_u16(const struct nlattr *n)
 {
     uint16_t v = 0;
     if (n && HADC_NLA_DATALEN(n) >= 2)
@@ -549,7 +549,7 @@ static uint16_t nla_get_u16(struct nlattr *n)
     return v;
 }
 
-static uint8_t nla_get_u8(struct nlattr *n)
+static uint8_t nla_get_u8(const struct nlattr *n)
 {
     uint8_t v = 0;
     if (n && HADC_NLA_DATALEN(n) >= 1)
@@ -671,19 +671,19 @@ static int parse_tuple_v4(struct nlattr *tuple,uint32_t *sip,uint16_t *sp,uint8_
     struct nlattr *ta=(struct nlattr*)HADC_NLA_DATA(tuple); int tl=HADC_NLA_DATALEN(tuple);
     struct nlattr *ipn=nla_find(ta,tl,CTA_TUPLE_IP), *prn=nla_find(ta,tl,CTA_TUPLE_PROTO);
     if(ipn){ struct nlattr *ia=(struct nlattr*)HADC_NLA_DATA(ipn); int il=HADC_NLA_DATALEN(ipn);
-        struct nlattr *v4s=nla_find(ia,il,CTA_IP_V4_SRC), *v4d=nla_find(ia,il,CTA_IP_V4_DST);
+        const struct nlattr *v4s=nla_find(ia,il,CTA_IP_V4_SRC), *v4d=nla_find(ia,il,CTA_IP_V4_DST);
         if(v4s&&HADC_NLA_DATALEN(v4s)>=4&&sip) memcpy(sip,HADC_NLA_DATA(v4s),4);
         if(v4d&&HADC_NLA_DATALEN(v4d)>=4&&dip) memcpy(dip,HADC_NLA_DATA(v4d),4);
     }
     if(prn){ struct nlattr *pa=(struct nlattr*)HADC_NLA_DATA(prn); int pl=HADC_NLA_DATALEN(prn);
-        struct nlattr *num=nla_find(pa,pl,CTA_PROTO_NUM);
+        const struct nlattr *num=nla_find(pa,pl,CTA_PROTO_NUM);
         if(num){ prnum = nla_get_u8(num); if(proto) *proto = prnum; }
         if(prnum==IPPROTO_ICMP){
-            struct nlattr *id=nla_find(pa,pl,CTA_PROTO_ICMP_ID), *ty=nla_find(pa,pl,CTA_PROTO_ICMP_TYPE), *co=nla_find(pa,pl,CTA_PROTO_ICMP_CODE);
+            const struct nlattr *id=nla_find(pa,pl,CTA_PROTO_ICMP_ID), *ty=nla_find(pa,pl,CTA_PROTO_ICMP_TYPE), *co=nla_find(pa,pl,CTA_PROTO_ICMP_CODE);
             if(id&&sp) *sp=nla_get_u16(id);
             if(dp){ uint8_t t=ty?nla_get_u8(ty):0, c=co?nla_get_u8(co):0; *dp = htons((uint16_t)((t<<8)|c)); }
         } else {
-            struct nlattr *spr=nla_find(pa,pl,CTA_PROTO_SRC_PORT), *dpr=nla_find(pa,pl,CTA_PROTO_DST_PORT);
+            const struct nlattr *spr=nla_find(pa,pl,CTA_PROTO_SRC_PORT), *dpr=nla_find(pa,pl,CTA_PROTO_DST_PORT);
             if(spr&&sp) *sp=nla_get_u16(spr);
             if(dpr&&dp) *dp=nla_get_u16(dpr);
         }
@@ -706,7 +706,7 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
     struct nlattr *attr=(struct nlattr*)((char*)nf+NLMSG_ALIGN(sizeof(*nf)));
     int alen=NLMSG_PAYLOAD(nh, sizeof(*nf));
 
-    struct nlattr *idn = nla_find(attr, alen, CTA_ID);
+    const struct nlattr *idn = nla_find(attr, alen, CTA_ID);
     if (ct_id && idn) *ct_id = ntohl(nla_get_u32(idn));
 
     if (out->ct_kind == 1) {
@@ -714,12 +714,12 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
         struct nlattr *exp_tuple=nla_find(attr,alen,CTA_EXPECT_TUPLE);
         struct nlattr *exp_mask=nla_find(attr,alen,CTA_EXPECT_MASK);
         struct nlattr *exp_master=nla_find(attr,alen,CTA_EXPECT_MASTER);
-        struct nlattr *exp_help=nla_find(attr,alen,CTA_EXPECT_HELP_NAME);
-        struct nlattr *exp_timeout=nla_find(attr,alen,CTA_EXPECT_TIMEOUT);
-        struct nlattr *exp_zone=nla_find(attr,alen,CTA_EXPECT_ZONE);
-        struct nlattr *exp_class=nla_find(attr,alen,CTA_EXPECT_CLASS);
-        struct nlattr *exp_flags=nla_find(attr,alen,CTA_EXPECT_FLAGS);
-        struct nlattr *exp_id=nla_find(attr,alen,CTA_EXPECT_ID);
+        const struct nlattr *exp_help=nla_find(attr,alen,CTA_EXPECT_HELP_NAME);
+        const struct nlattr *exp_timeout=nla_find(attr,alen,CTA_EXPECT_TIMEOUT);
+        const struct nlattr *exp_zone=nla_find(attr,alen,CTA_EXPECT_ZONE);
+        const struct nlattr *exp_class=nla_find(attr,alen,CTA_EXPECT_CLASS);
+        const struct nlattr *exp_flags=nla_find(attr,alen,CTA_EXPECT_FLAGS);
+        const struct nlattr *exp_id=nla_find(attr,alen,CTA_EXPECT_ID);
         if (ct_id && exp_id) *ct_id = ntohl(nla_get_u32(exp_id));
         /* tuple is the expected flow */
         if(!exp_tuple && !exp_master) return false;
@@ -756,7 +756,8 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
     (void)parse_tuple_v4(orig,&out->orig_src,&out->orig_sport,&proto,&out->orig_dst,&out->orig_dport);
     out->proto = proto;
     (void)parse_tuple_v4(repl,&out->repl_src,&out->repl_sport,&proto,&out->repl_dst,&out->repl_dport);
-    struct nlattr *st=nla_find(attr,alen,CTA_STATUS), *to=nla_find(attr,alen,CTA_TIMEOUT), *mk=nla_find(attr,alen,CTA_MARK), *zn=nla_find(attr,alen,CTA_ZONE), *pi=nla_find(attr,alen,CTA_PROTOINFO), *hp=nla_find(attr,alen,CTA_HELP);
+    const struct nlattr *st=nla_find(attr,alen,CTA_STATUS), *to=nla_find(attr,alen,CTA_TIMEOUT), *mk=nla_find(attr,alen,CTA_MARK), *zn=nla_find(attr,alen,CTA_ZONE);
+    struct nlattr *pi=nla_find(attr,alen,CTA_PROTOINFO), *hp=nla_find(attr,alen,CTA_HELP);
     struct nlattr *nats=nla_find(attr,alen,CTA_NAT_SRC), *natd=nla_find(attr,alen,CTA_NAT_DST);
     struct nlattr *sao=nla_find(attr,alen,CTA_SEQ_ADJ_ORIG), *sar=nla_find(attr,alen,CTA_SEQ_ADJ_REPLY);
     if(st) out->status=ntohl(nla_get_u32(st));
@@ -766,33 +767,33 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
     if(pi){ struct nlattr *pia=(struct nlattr*)HADC_NLA_DATA(pi); int pil=HADC_NLA_DATALEN(pi);
         struct nlattr *tcp=nla_find(pia,pil,CTA_PROTOINFO_TCP);
         if(tcp){ struct nlattr *ta=(struct nlattr*)HADC_NLA_DATA(tcp); int tl=HADC_NLA_DATALEN(tcp);
-            struct nlattr *state=nla_find(ta,tl,CTA_PROTOINFO_TCP_STATE); if(state) out->tcp_state=nla_get_u8(state); }
+            const struct nlattr *state=nla_find(ta,tl,CTA_PROTOINFO_TCP_STATE); if(state) out->tcp_state=nla_get_u8(state); }
     }
     if(out->status & IPS_NAT_MASK) out->flags|=1;
     if(nats || natd || sao || sar) out->flags |= 1; /* explicit NAT/seqadj implies NAT */
     if(out->status & IPS_ASSURED) out->flags|=4;
     if(hp){ struct nlattr *ha=(struct nlattr*)HADC_NLA_DATA(hp); int hl=HADC_NLA_DATALEN(hp);
-        struct nlattr *name=nla_find(ha,hl,CTA_HELP_NAME);
+        const struct nlattr *name=nla_find(ha,hl,CTA_HELP_NAME);
         if(name){ int dl=HADC_NLA_DATALEN(name); if(dl>0){ char nb[32]; int c=dl<31?dl:31; memcpy(nb,HADC_NLA_DATA(name),c); nb[c]='\0'; if(strstr(nb,"sip")){ out->helper_id=1; out->flags|=2; } } }
     }
     /* parse NAT manip and seqadj details for replication/apply */
     if (nats) {
         struct nlattr *na=(struct nlattr*)HADC_NLA_DATA(nats); int nl=HADC_NLA_DATALEN(nats);
-        struct nlattr *ip=nla_find(na,nl,CTA_NAT_V4_MINIP);
+        const struct nlattr *ip=nla_find(na,nl,CTA_NAT_V4_MINIP);
         struct nlattr *pn=nla_find(na,nl,CTA_NAT_PROTO);
         if (ip && HADC_NLA_DATALEN(ip)>=4) { memcpy(&out->nat_src_ip, HADC_NLA_DATA(ip), 4); out->flags |= 0x10; }
         if (pn) { struct nlattr *pa=(struct nlattr*)HADC_NLA_DATA(pn); int pl=HADC_NLA_DATALEN(pn);
-            struct nlattr *pmin=nla_find(pa,pl,CTA_PROTONAT_PORT_MIN);
+            const struct nlattr *pmin=nla_find(pa,pl,CTA_PROTONAT_PORT_MIN);
             if (pmin) { out->nat_src_port = nla_get_u16(pmin); out->flags |= 0x10; }
         }
     }
     if (natd) {
         struct nlattr *na=(struct nlattr*)HADC_NLA_DATA(natd); int nl=HADC_NLA_DATALEN(natd);
-        struct nlattr *ip=nla_find(na,nl,CTA_NAT_V4_MINIP);
+        const struct nlattr *ip=nla_find(na,nl,CTA_NAT_V4_MINIP);
         struct nlattr *pn=nla_find(na,nl,CTA_NAT_PROTO);
         if (ip && HADC_NLA_DATALEN(ip)>=4) { memcpy(&out->nat_dst_ip, HADC_NLA_DATA(ip), 4); out->flags |= 0x20; }
         if (pn) { struct nlattr *pa=(struct nlattr*)HADC_NLA_DATA(pn); int pl=HADC_NLA_DATALEN(pn);
-            struct nlattr *pmin=nla_find(pa,pl,CTA_PROTONAT_PORT_MIN);
+            const struct nlattr *pmin=nla_find(pa,pl,CTA_PROTONAT_PORT_MIN);
             if (pmin) { out->nat_dst_port = nla_get_u16(pmin); out->flags |= 0x20; }
         }
     }
@@ -826,7 +827,7 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
     }
     if (sao) {
         struct nlattr *sa=(struct nlattr*)HADC_NLA_DATA(sao); int sl=HADC_NLA_DATALEN(sao);
-        struct nlattr *cp=nla_find(sa,sl,CTA_SEQADJ_CORRECTION_POS), *ob=nla_find(sa,sl,CTA_SEQADJ_OFFSET_BEFORE), *oa=nla_find(sa,sl,CTA_SEQADJ_OFFSET_AFTER);
+        const struct nlattr *cp=nla_find(sa,sl,CTA_SEQADJ_CORRECTION_POS), *ob=nla_find(sa,sl,CTA_SEQADJ_OFFSET_BEFORE), *oa=nla_find(sa,sl,CTA_SEQADJ_OFFSET_AFTER);
         if (cp) out->seqadj_orig_correction_pos = ntohl(nla_get_u32(cp));
         if (ob) out->seqadj_orig_offset_before = (int32_t)ntohl(nla_get_u32(ob));
         if (oa) out->seqadj_orig_offset_after = (int32_t)ntohl(nla_get_u32(oa));
@@ -834,7 +835,7 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
     }
     if (sar) {
         struct nlattr *sa=(struct nlattr*)HADC_NLA_DATA(sar); int sl=HADC_NLA_DATALEN(sar);
-        struct nlattr *cp=nla_find(sa,sl,CTA_SEQADJ_CORRECTION_POS), *ob=nla_find(sa,sl,CTA_SEQADJ_OFFSET_BEFORE), *oa=nla_find(sa,sl,CTA_SEQADJ_OFFSET_AFTER);
+        const struct nlattr *cp=nla_find(sa,sl,CTA_SEQADJ_CORRECTION_POS), *ob=nla_find(sa,sl,CTA_SEQADJ_OFFSET_BEFORE), *oa=nla_find(sa,sl,CTA_SEQADJ_OFFSET_AFTER);
         if (cp) out->seqadj_repl_correction_pos = ntohl(nla_get_u32(cp));
         if (ob) out->seqadj_repl_offset_before = (int32_t)ntohl(nla_get_u32(ob));
         if (oa) out->seqadj_repl_offset_after = (int32_t)ntohl(nla_get_u32(oa));
@@ -956,7 +957,7 @@ static hadc_ct_shadow_ent_t *shadow_alloc_slot(struct hadc_conntrack *ct, const 
     uint64_t oldest = UINT64_MAX;
     uint64_t now = (uint64_t)hadc_now_ms();
     for (size_t i = 0; i < ct->n_shadow; i++) {
-        hadc_ct_shadow_ent_t *s = &ct->shadow[i];
+        const hadc_ct_shadow_ent_t *s = &ct->shadow[i];
         if (!s->valid) { victim = i; break; }
         if (s->pending_del && now - s->deleted_ms < HADC_CT_SHADOW_DEL_GRACE_MS)
             continue;
@@ -1597,7 +1598,43 @@ static bool probe_cthelper_sip(void)
     return found;
 }
 
-static void refresh_helper_cache_locked(struct hadc_conntrack *ct, bool nl_helper)
+typedef struct {
+    bool sip_helper_on;
+    bool helper_mod;
+    bool conntrack_available;
+} hadc_helper_probe_t;
+
+static hadc_helper_probe_t probe_helper_files(bool enabled)
+{
+    hadc_helper_probe_t probe = {false, false, false};
+    if (!enabled)
+        return probe;
+
+    FILE *f = fopen("/proc/sys/net/netfilter/nf_conntrack_helper", "r");
+    if (f) {
+        int v = 0;
+        if (fscanf(f, "%d", &v) == 1)
+            probe.sip_helper_on = (v != 0);
+        fclose(f);
+    }
+    f = fopen("/proc/modules", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "nf_conntrack_sip", 16) == 0 ||
+                strncmp(line, "nf_nat_sip", 10) == 0) {
+                probe.helper_mod = true;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    probe.conntrack_available = (access("/proc/net/nf_conntrack", R_OK) == 0);
+    return probe;
+}
+
+static void refresh_helper_cache_locked(struct hadc_conntrack *ct, bool nl_helper,
+                                        const hadc_helper_probe_t *probe)
 {
     /* SIP/VoIP helper status cache; nfnetlink probe result supplied by caller
      * (probe can block briefly and must not run under ct->lock). */
@@ -1608,35 +1645,12 @@ static void refresh_helper_cache_locked(struct hadc_conntrack *ct, bool nl_helpe
         return;
     }
 
-    bool sip_helper_on = false;
-    bool helper_mod = false;
-
-    FILE *f = fopen("/proc/sys/net/netfilter/nf_conntrack_helper", "r");
-    if (f) {
-        int v = 0;
-        if (fscanf(f, "%d", &v) == 1)
-            sip_helper_on = (v != 0);
-        fclose(f);
-    }
-    f = fopen("/proc/modules", "r");
-    if (f) {
-        char line[256];
-        while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, "nf_conntrack_sip", 16) == 0 ||
-                strncmp(line, "nf_nat_sip", 10) == 0) {
-                helper_mod = true;
-                break;
-            }
-        }
-        fclose(f);
-    }
-
-    if (nl_helper || helper_mod || sip_helper_on) {
+    if (nl_helper || probe->helper_mod || probe->sip_helper_on) {
         ct->st.sip_helper = HADC_CT_HELPER_AVAILABLE;
         snprintf(ct->st.sip_helper_reason, sizeof(ct->st.sip_helper_reason),
                  "sip helper (nl=%d mod=%d sys=%d)",
-                 nl_helper ? 1 : 0, helper_mod ? 1 : 0, sip_helper_on ? 1 : 0);
-    } else if (access("/proc/net/nf_conntrack", R_OK) == 0) {
+                 nl_helper ? 1 : 0, probe->helper_mod ? 1 : 0, probe->sip_helper_on ? 1 : 0);
+    } else if (probe->conntrack_available) {
         ct->st.sip_helper = ct->sip_mode == HADC_CT_SIP_REQUIRE ? HADC_CT_HELPER_DEGRADED : HADC_CT_HELPER_UNKNOWN;
         snprintf(ct->st.sip_helper_reason, sizeof(ct->st.sip_helper_reason),
                  "conntrack available, sip helper not detected");
@@ -1761,7 +1775,6 @@ static int peer_flush_partial(struct hadc_conntrack *ct, hadc_ct_peer_t *p)
             p->tx_partial_type == HADC_CT_MSG_UPSERT ||
             p->tx_partial_type == HADC_CT_MSG_DELETE)
             ct->st.tx_entries++;
-        p->tx_partial_counted = true;
     }
     p->tx_partial_len = 0;
     p->tx_partial_off = 0;
@@ -2268,7 +2281,7 @@ static void peer_rx(struct hadc_conntrack *ct, hadc_ct_peer_t *p)
 static void accept_peer(struct hadc_conntrack *ct)
 {
     for (;;) {
-        struct sockaddr_in sa; socklen_t sl = sizeof(sa);
+        struct sockaddr_in sa = {0}; socklen_t sl = sizeof(sa);
         int fd = accept4(ct->listen_fd, (struct sockaddr *)&sa, &sl, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
@@ -2411,9 +2424,11 @@ static void *conntrack_thread_main(void *arg)
             now - ct->last_helper_refresh_ms >= (uint64_t)ct->helper_cache_refresh_s * 1000) {
             int sip_mode = ct->sip_mode;
             pthread_mutex_unlock(&ct->lock);
-            bool nl_helper = (sip_mode != HADC_CT_SIP_OFF) ? probe_cthelper_sip() : false;
+            bool sip_enabled = sip_mode != HADC_CT_SIP_OFF;
+            bool nl_helper = sip_enabled ? probe_cthelper_sip() : false;
+            hadc_helper_probe_t probe = probe_helper_files(sip_enabled);
             pthread_mutex_lock(&ct->lock);
-            refresh_helper_cache_locked(ct, nl_helper);
+            refresh_helper_cache_locked(ct, nl_helper, &probe);
         }
         if (now - ct->last_addr_refresh_ms >= 10000)
             refresh_owned_addrs_locked(ct, ct->ctx);
@@ -2640,10 +2655,12 @@ int hadc_conntrack_init(hadc_ctx_t *ctx)
     ct->generation = 1;
     ct->last_resync_ms = (uint64_t)hadc_now_ms();
     ct->last_timer_sync_ms = (uint64_t)hadc_now_ms();
-    bool nl_init = ctx->conf.conntrack_sync.helpers.sip != HADC_CT_SIP_OFF ? probe_cthelper_sip() : false;
+    bool sip_enabled = ctx->conf.conntrack_sync.helpers.sip != HADC_CT_SIP_OFF;
+    bool nl_init = sip_enabled ? probe_cthelper_sip() : false;
+    hadc_helper_probe_t probe = probe_helper_files(sip_enabled);
     pthread_mutex_lock(&ct->lock);
     snapshot_config_locked(ct, ctx);
-    refresh_helper_cache_locked(ct, nl_init);
+    refresh_helper_cache_locked(ct, nl_init, &probe);
     pthread_mutex_unlock(&ct->lock);
     ctx->conntrack = ct;
     return 0;
@@ -2741,12 +2758,12 @@ void hadc_conntrack_notify_config(hadc_ctx_t *ctx)
     struct hadc_conntrack *ct = ctx ? ctx->conntrack : NULL;
     if (!ct)
         return;
-    bool nl_cfg = false;
-    if (ctx->conf.conntrack_sync.helpers.sip != HADC_CT_SIP_OFF)
-        nl_cfg = probe_cthelper_sip();
+    bool sip_enabled = ctx->conf.conntrack_sync.helpers.sip != HADC_CT_SIP_OFF;
+    bool nl_cfg = sip_enabled ? probe_cthelper_sip() : false;
+    hadc_helper_probe_t probe = probe_helper_files(sip_enabled);
     pthread_mutex_lock(&ct->lock);
     snapshot_config_locked(ct, ctx);
-    refresh_helper_cache_locked(ct, nl_cfg);
+    refresh_helper_cache_locked(ct, nl_cfg, &probe);
     pthread_mutex_unlock(&ct->lock);
     ct_wake(ct);
 }

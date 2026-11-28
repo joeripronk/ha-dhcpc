@@ -319,7 +319,7 @@ static int cache_gw_mac(hadc_ctx_t *ctx)
     return 1;
 }
 
-static void abort_tcp_on_newip(hadc_ctx_t *ctx, const struct in_addr *old_addr)
+static void abort_tcp_on_newip(const hadc_ctx_t *ctx, const struct in_addr *old_addr)
 {
     int fd;
     int destroyed = 0, failed = 0, truncated = 0;
@@ -372,12 +372,12 @@ static void abort_tcp_on_newip(hadc_ctx_t *ctx, const struct in_addr *old_addr)
             break;
         for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf; NLMSG_OK(nlh, (unsigned)n);
              nlh = NLMSG_NEXT(nlh, n)) {
-            struct inet_diag_msg *d;
+            const struct inet_diag_msg *d;
 
             if (nlh->nlmsg_type == NLMSG_DONE)
                 goto dump_done;
             if (nlh->nlmsg_type == NLMSG_ERROR) {
-                struct nlmsgerr *e = NLMSG_DATA(nlh);
+                const struct nlmsgerr *e = NLMSG_DATA(nlh);
                 hadc_warn("newip: sock_diag dump error: %s", strerror(-e->error));
                 close(fd);
                 return;
@@ -437,7 +437,7 @@ dump_done:
                 for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf; NLMSG_OK(nlh, (unsigned)n);
                      nlh = NLMSG_NEXT(nlh, n)) {
                     if (nlh->nlmsg_type == NLMSG_ERROR) {
-                        struct nlmsgerr *e = NLMSG_DATA(nlh);
+                        const struct nlmsgerr *e = NLMSG_DATA(nlh);
                         if (e->error == 0)
                             destroyed++;
                         else
@@ -632,8 +632,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
 
     if (old_role == new_role)
         return;
-    if (new_role == HADC_ROLE_PROMOTING ||
-        (new_role == HADC_ROLE_MASTER && old_role != HADC_ROLE_MASTER)) {
+    if (new_role == HADC_ROLE_PROMOTING || new_role == HADC_ROLE_MASTER) {
         /* PROMOTING for a live handoff; a SLAVE->MASTER transition is a
          * dead-master promotion. Both need the same dataplane sequence. */
         ctx->promotion_pending = true;
@@ -811,7 +810,10 @@ static int ctl_client(const char *conf_path, const char *local_path, const char 
         fprintf(stderr, "ha-dhcpc ctl: no reply from daemon\n");
         return 1;
     }
-    reply[total] = '\0';
+    size_t used = (size_t)total;
+    if (used >= sizeof(reply))
+        used = sizeof(reply) - 1;
+    reply[used] = '\0';
     fputs(reply, stdout);
     return 0;
 }
@@ -1062,7 +1064,10 @@ static int status_client(const char *conf_path, const char *local_path,
         fprintf(stderr, "ha-dhcpc status: no reply from daemon\n");
         return 1;
     }
-    buf[total] = '\0';
+    size_t used = (size_t)total;
+    if (used >= sizeof(buf))
+        used = sizeof(buf) - 1;
+    buf[used] = '\0';
     json_error_t jerr;
     json_t *st = json_loads(buf, 0, &jerr);
     if (!st) {
