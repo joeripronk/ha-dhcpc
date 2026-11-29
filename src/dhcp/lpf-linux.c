@@ -38,42 +38,48 @@
 #include <unistd.h>
 
 /* Kernel-side receive filter: IPv4 UDP to our DHCP port, with one VLAN tag.
- * Without it every frame on the WAN interface wakes the event loop. */
+ * Without it every frame on the WAN interface wakes the event loop.
+ * Exposed for integration tests that attach it to a socketpair. */
+    static struct sock_filter dhcp_filter_prog[] = {
+        /* BPF_IND loads from X + k (NOT X + A); X is the IP header offset. */
+        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),                 /* 0: ethertype */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 3, 0),    /* 1: plain IPv4 -> 5 */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_8021Q, 0, 16),/* 2: VLAN else reject */
+        BPF_STMT(BPF_LDX | BPF_K, 18),                          /* 3: X = IP offset w/ VLAN */
+        BPF_STMT(BPF_JMP | BPF_JA, 1),                          /* 4: -> 6 */
+        BPF_STMT(BPF_LDX | BPF_K, 14),                          /* 5: X = IP offset */
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* 6: ip version/IHL */
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 10),       /* 8: IPv4 else reject */
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 9),                 /* 9: ip protocol at X+9 */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 8), /* 10: UDP else reject */
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* 11: IHL again */
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),
+        BPF_STMT(BPF_ALU | BPF_MUL | BPF_K, 4),
+        BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),                /* 14: + IP offset */
+        BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 2),                /* 15: UDP dport offset */
+        BPF_STMT(BPF_MISC | BPF_TAX, 0),                       /* 16: X = dport offset */
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),                 /* 17: dport at X+0 */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, LOCAL_PORT, 1, 0),  /* 18: accept -> 20 */
+        BPF_STMT(BPF_RET | BPF_K, 0),                           /* 19: reject */
+        BPF_STMT(BPF_RET | BPF_K, (uint32_t)~0U)                /* 20: accept */
+    };
+
+static struct sock_fprog dhcp_filter = {
+    .len = sizeof(dhcp_filter_prog) / sizeof(dhcp_filter_prog[0]),
+    .filter = dhcp_filter_prog
+};
+
+const struct sock_fprog *
+lpf_dhcp_filter(void)
+{
+    return &dhcp_filter;
+}
+
 static void
 lpf_attach_filter(int fd)
 {
-    static struct sock_filter prog[] = {
-        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),                 /* ethertype */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 3, 0),    /* plain IPv4 -> pc5 */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_8021Q, 0, 20),/* VLAN else reject */
-        BPF_STMT(BPF_LDX | BPF_K, 18),                          /* X = IP offset with VLAN */
-        BPF_STMT(BPF_JMP | BPF_JA, 1),                          /* -> pc6 */
-        BPF_STMT(BPF_LDX | BPF_K, 14),                          /* X = IP offset without VLAN */
-        BPF_STMT(BPF_LD | BPF_K, 0),
-        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* ip version/IHL at X */
-        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 13),       /* IPv4 else reject */
-        BPF_STMT(BPF_LD | BPF_K, 9),
-        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* ip protocol at X+9 */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 10),/* UDP else reject */
-        BPF_STMT(BPF_LD | BPF_K, 0),
-        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* IHL again */
-        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),
-        BPF_STMT(BPF_ALU | BPF_MUL | BPF_K, 4),
-        BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),                /* + IP offset */
-        BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 2),                /* UDP dport offset */
-        BPF_STMT(BPF_MISC | BPF_TAX, 0),                       /* X = dport offset */
-        BPF_STMT(BPF_LD | BPF_K, 0),                           /* A = 0: IND uses X+A */
-        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),                 /* dport at X */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, LOCAL_PORT, 1, 0),  /* accept -> pc24 */
-        BPF_STMT(BPF_RET | BPF_K, 0),
-        BPF_STMT(BPF_RET | BPF_K, (uint32_t)~0U)
-    };
-    static struct sock_fprog filter = {
-        .len = sizeof(prog) / sizeof(prog[0]),
-        .filter = prog
-    };
-    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof(filter)) < 0)
+    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &dhcp_filter, sizeof(dhcp_filter)) < 0)
         warning("cannot attach DHCP receive filter: %m");
 }
 

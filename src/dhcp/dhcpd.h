@@ -492,5 +492,8 @@ int  dhcp_core_force_renew(const char *interface);
 int  dhcp_core_drop_interface(struct interface_info *);
 void dispatch_step(void);
 int  linux_route_socket(void);
+/* The exact kernel BPF program installed on DHCP receive sockets (for tests). */
+struct sock_fprog;
+const struct sock_fprog *lpf_dhcp_filter(void);
 /* Daemon-side notification: the core closed a protocol fd it no longer owns. */
 void dhcp_core_fd_closed(int fd);
