@@ -10,7 +10,7 @@
 
 #define HADC_NODE_ID_MAX   64
 #define HADC_IFNAME_MAX    16
-#define HADC_PATH_MAX      4096
+#define HADC_PATH_MAX      1024 /* ample for sockets/lease/config/hook paths */
 #define HADC_MAC_LEN       6
 #define HADC_MEMBERS_MAX   16
 #define HADC_DNS_MAX       8

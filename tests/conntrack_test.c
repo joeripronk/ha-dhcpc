@@ -101,7 +101,7 @@ static void test_hdr_wire(void) {
 static void test_shadow_stage_prune_and_compact(void) {
     struct hadc_conntrack ct;
     memset(&ct, 0, sizeof(ct));
-    shadow_hash_init(&ct);
+    if (ct_tables_ensure(&ct) != 0) { fprintf(stderr, "FAIL: ct_tables_ensure\n"); failures++; return; }
     ct.max_entry_age_s = 10;
     hadc_ct_entry_v1_t e;
     memset(&e, 0, sizeof(e));
@@ -151,7 +151,7 @@ static void test_shadow_stage_prune_and_compact(void) {
 static void test_shadow_eviction_when_full(void) {
     struct hadc_conntrack ct;
     memset(&ct, 0, sizeof(ct));
-    shadow_hash_init(&ct);
+    if (ct_tables_ensure(&ct) != 0) { fprintf(stderr, "FAIL: ct_tables_ensure\n"); failures++; return; }
     ct.max_entry_age_s = 0;
     for (size_t i = 0; i < HADC_CT_SHADOW_MAX; i++) {
         hadc_ct_entry_v1_t e;
@@ -183,9 +183,9 @@ static void test_shadow_eviction_when_full(void) {
 static void test_apply_pending_alloc_find(void) {
     struct hadc_conntrack ct;
     memset(&ct, 0, sizeof(ct));
+    if (ct_tables_ensure(&ct) != 0) { fprintf(stderr, "FAIL: ct_tables_ensure\n"); failures++; return; }
     ct.ctnl_fd = -1;
     ct.ctnl_apply_seq = 10;
-    ct_apply_reset(&ct);
     for (int i = 0; i < HADC_CT_APPLY_PENDING_MAX; i++) {
         hadc_ct_apply_pending_t *ap = ctnl_alloc_apply(&ct);
         TASSERT(ap != NULL, "alloc pending slot");

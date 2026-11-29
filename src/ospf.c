@@ -49,7 +49,7 @@
 #define OSPF_ALLDRouters   "224.0.0.6"
 
 #define OSPF_MAX_IFACES HADC_CLUSTER_IF_MAX
-#define OSPF_MAX_NEIGHBORS 64
+#define OSPF_MAX_NEIGHBORS 32 /* cluster max 16 + room for external OSPF peers */
 #define OSPF_MAX_LSAS 128
 #define OSPF_LSA_HASH_SIZE 256 /* power of two, >= 2 * OSPF_MAX_LSAS */
 #define OSPF_MTU 1500
@@ -193,6 +193,8 @@ typedef struct {
 } ospf_state_t;
 
 static ospf_state_t g_ospf;
+static json_t *g_ospf_status_snapshot;
+static pthread_mutex_t g_ospf_snap_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Guards g_ospf. The OSPF thread holds it across RX/tick/FSM/LSDB/SPF; the
  * main-loop entry points (originate/default_candidates/learned_routes/status/
@@ -446,6 +448,8 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
             g_ospf.n_lsas++;
             ospf_topo_bump();
         }
+        json_decref(saved); /* adopted entries own their copied bodies now */
+        ctx->persist_ospf_lsas = NULL;
     }
     g_ospf.pipe[0] = g_ospf.pipe[1] = -1;
     if (pthread_mutex_init(&g_ospf.lock, NULL) != 0) {
@@ -537,6 +541,12 @@ void hadc_ospf_shutdown(hadc_ctx_t *ctx)
         free(g_ospf.lsdb[i].body);
         g_ospf.lsdb[i].body = NULL;
     }
+    pthread_mutex_lock(&g_ospf_snap_lock);
+    if (g_ospf_status_snapshot) {
+        json_decref(g_ospf_status_snapshot);
+        g_ospf_status_snapshot = NULL;
+    }
+    pthread_mutex_unlock(&g_ospf_snap_lock);
     pthread_mutex_destroy(&g_ospf.lock);
     memset(&g_ospf, 0, sizeof(g_ospf));
     g_ospf.fd = -1;
@@ -2860,8 +2870,6 @@ static json_t *ospf_status_locked(hadc_ctx_t *ctx)
 
 /* Last successful status snapshot so a busy OSPF thread never makes the ctl
  * path wait: when the lock is busy we serve the snapshot marked stale. */
-static json_t *g_ospf_status_snapshot;
-static pthread_mutex_t g_ospf_snap_lock = PTHREAD_MUTEX_INITIALIZER;
 
 json_t *hadc_ospf_status(hadc_ctx_t *ctx)
 {

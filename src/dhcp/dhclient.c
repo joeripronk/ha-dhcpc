@@ -942,6 +942,8 @@ freeit:
 
 	/* If it was a BOOTREPLY, we can just take the address right now. */
 	if (!picked->options[DHO_DHCP_MESSAGE_TYPE].len) {
+		if (ip->client->new)
+			free_client_lease(ip->client->new);
 		ip->client->new = picked;
 
 		/* Make up some lease expiry times
@@ -1017,6 +1019,10 @@ dhcpack(struct packet *packet)
 		return;
 	}
 
+	/* A retransmitted DHCPACK can arrive before bind_lease() commits the
+	 * previous candidate; don't lose it. */
+	if (ip->client->new)
+		free_client_lease(ip->client->new);
 	ip->client->new = lease;
 
 	/* Stop resending DHCPREQUEST. */
@@ -2729,7 +2735,7 @@ script_set_env(struct client_state *client, const char *prefix,
 			int newscriptEnvsize = client->scriptEnvsize + 50;
 
 			newscriptEnv = realloc(client->scriptEnv,
-			    newscriptEnvsize);
+			    newscriptEnvsize * sizeof(*client->scriptEnv));
 			if (newscriptEnv == NULL) {
 				free(client->scriptEnv);
 				client->scriptEnv = NULL;
@@ -3092,7 +3098,7 @@ ipv4addrs(const char * buf)
 const char *
 option_as_string(unsigned int code, unsigned char *data, int len)
 {
-	static char optbuf[32768]; /* XXX */
+	static char optbuf[2048]; /* DHCP payload is MTU-bounded */
 	char *op = optbuf;
 	int opleft = sizeof(optbuf);
 	unsigned char *dp = data;

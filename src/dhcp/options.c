@@ -634,7 +634,7 @@ const char *
 pretty_print_option(unsigned int code, unsigned char *data, int len,
     int emit_commas, int emit_quotes)
 {
-	static char optbuf[32768]; /* XXX */
+	static char optbuf[2048]; /* DHCP payload is MTU-bounded */
 	int hunksize = 0, numhunk = -1, numelem = 0;
 	char fmtbuf[32], *op = optbuf;
 	int i, j, k, opleft = sizeof(optbuf);

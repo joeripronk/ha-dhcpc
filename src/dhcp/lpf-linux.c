@@ -153,12 +153,10 @@ if_register_receive(struct interface_info *info)
 		error("Can't get socket buffer length: %m");
 	(void)flag;
 
-	/* Receive buffer: one whole frame per read. */
-	info->rbuf_max = 65536 + 64;
-	info->rbuf = malloc(info->rbuf_max);
-	if (!info->rbuf)
-		error("Can't allocate %lu bytes for input buffer.",
-	    (unsigned long)info->rbuf_max);
+	/* receive_packet() reads straight into its own bounded stack frame;
+	 * the legacy rbuf fields are unused. */
+	info->rbuf_max = 0;
+	info->rbuf = NULL;
 	info->rbuf_offset = 0;
 	info->rbuf_len = 0;
 }
@@ -168,7 +166,7 @@ send_packet_unpriv(int privfd, struct dhcp_packet *raw, size_t len,
     struct in_addr from, struct in_addr to)
 {
 	struct interface_info *interface = ifi;
-	unsigned char buf[65536 + 64];
+	unsigned char buf[2048];
 	struct iovec iov[2];
 	struct msghdr msg;
 	struct sockaddr_in sato;
@@ -183,6 +181,10 @@ send_packet_unpriv(int privfd, struct dhcp_packet *raw, size_t len,
 		assemble_udp_ip_header(buf, &bufp, from.s_addr, to.s_addr,
 		    htons(REMOTE_PORT), (unsigned char *)raw, (int)len);
 
+		if (bufp + len > sizeof(buf)) {
+			warning("send_packet: DHCP packet too large (%zu bytes)", len);
+			return;
+		}
 		memcpy(buf + bufp, raw, len);
 		frame_len = bufp + len;
 
@@ -223,7 +225,7 @@ receive_packet(struct interface_info *interface, unsigned char *buf,
     size_t len, struct sockaddr_in *from, struct hardware *hfrom)
 {
 	struct sockaddr_in sfrom;
-	unsigned char frame[65536 + 64];
+	unsigned char frame[2048]; /* BPF passes only DHCP frames (<= MTU) */
 	unsigned ihl, udp_dport;
 	ssize_t n, off, dlen;
 

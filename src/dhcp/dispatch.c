@@ -328,7 +328,7 @@ dhcp_core_get_fds(int *fds, int max)
 void
 got_one(struct protocol *l)
 {
-	struct sockaddr_in from;
+	struct sockaddr_in from = {0};
 	struct hardware hfrom;
 	struct iaddr ifrom;
 	ssize_t result;

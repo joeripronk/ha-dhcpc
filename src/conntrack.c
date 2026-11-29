@@ -47,7 +47,7 @@
 #define HADC_CT_MAGIC2 'T'
 #define HADC_CT_MAGIC3 '1'
 #define HADC_CT_VER 4
-#define HADC_CT_MAX_FRAME 65536
+#define HADC_CT_MAX_FRAME 4096 /* binary entries ~100 B; JSON control frames small */
 #define HADC_CT_MAX_OWNED 128
 #define HADC_CT_SHADOW_MAX 4096
 #define HADC_CT_SHADOW_HASH 8192
@@ -59,7 +59,7 @@
 #define HADC_CT_APPLY_HASH 16384 /* power of two, >= 2 * pending slots */
 #define HADC_CT_APPLY_ACK_MS 1000
 #define HADC_CT_APPLY_MAX_RETRIES 3
-#define HADC_CT_DUMP_EVENT_BUF_MAX 8192 /* survive bursts during a full dump */
+#define HADC_CT_DUMP_EVENT_BUF_MAX 2048 /* overflow aborts the dump and resyncs */
 /* A master's DELETE may be its own local teardown during a handoff, not a
  * global flow end. Keep the replica state this long so a promoting node can
  * still install it; prune_shadow() expires it afterwards. */
@@ -217,15 +217,15 @@ struct hadc_conntrack {
     uint64_t ctnl_dump_start_ms;
     uint32_t ctnl_dump_seq;
     uint32_t ctnl_apply_seq;
-    hadc_ct_apply_pending_t apply_pending[HADC_CT_APPLY_PENDING_MAX];
+    hadc_ct_apply_pending_t *apply_pending;
     /* O(1) pending-slot management: free stack, seq-indexed lookup and a
      * lazy min-heap of retry deadlines (stale entries are dropped on pop). */
-    uint32_t apply_free[HADC_CT_APPLY_PENDING_MAX];
+    uint32_t *apply_free;
     size_t apply_nfree;
-    int32_t apply_by_seq[HADC_CT_APPLY_HASH];
-    hadc_ct_retry_ent_t apply_heap[HADC_CT_APPLY_PENDING_MAX];
+    int32_t *apply_by_seq;
+    hadc_ct_retry_ent_t *apply_heap;
     size_t apply_heap_n;
-    hadc_ct_dump_ev_t dump_event_buf[HADC_CT_DUMP_EVENT_BUF_MAX];
+    hadc_ct_dump_ev_t *dump_event_buf;
     size_t dump_event_count;
     bool dump_event_overflow;
     bool dump_failed; /* dump failed/overflowed: never send an empty SNAPSHOT_END */
@@ -262,7 +262,9 @@ struct hadc_conntrack {
     struct in_addr base_addrs[HADC_CT_MAX_OWNED];
     size_t n_base_addrs;
     struct in_addr self_sync;
-    hadc_ct_peer_t peers[HADC_MEMBERS_MAX];
+    /* Large tables are heap-allocated on first enable: sync is off by default,
+     * so an idle node does not reserve ~3 MB of RAM. */
+    hadc_ct_peer_t *peers;
     size_t n_peers;
 
     /* owned/managed IPv4 set for classification (IPv4-only v1) */
@@ -271,10 +273,10 @@ struct hadc_conntrack {
     bool addr_cache_valid;
     uint64_t last_addr_refresh_ms;
 
-    hadc_ct_shadow_ent_t shadow[HADC_CT_SHADOW_MAX];
+    hadc_ct_shadow_ent_t *shadow;
     size_t n_shadow;
     int16_t shadow_buckets[HADC_CT_SHADOW_HASH];
-    uint32_t shadow_free[HADC_CT_SHADOW_MAX]; /* stack of reusable invalid slots */
+    uint32_t *shadow_free; /* stack of reusable invalid slots */
     size_t shadow_nfree;
     uint32_t shadow_evict_cursor; /* rotating cursor for bounded eviction scan */
 
@@ -302,6 +304,51 @@ struct hadc_conntrack {
     uint32_t compare_last_gen;
     char compare_last_master[HADC_NODE_ID_MAX];
 };
+
+static void shadow_hash_init(struct hadc_conntrack *ct);
+static void ct_apply_reset(struct hadc_conntrack *ct);
+static void ct_tables_free(struct hadc_conntrack *ct);
+
+/* The sync tables dominate conntrack's footprint but are unused when sync is
+ * disabled (the default). Allocate them once on first enable and release on
+ * shutdown; all existing indexing is unchanged because the fields are arrays
+ * of pointers semantics after this conversion. */
+static int ct_tables_ensure(struct hadc_conntrack *ct)
+{
+    if (ct->peers)
+        return 0;
+    ct->peers = calloc(HADC_MEMBERS_MAX, sizeof(*ct->peers));
+    ct->apply_pending = calloc(HADC_CT_APPLY_PENDING_MAX, sizeof(*ct->apply_pending));
+    ct->apply_free = calloc(HADC_CT_APPLY_PENDING_MAX, sizeof(*ct->apply_free));
+    ct->apply_by_seq = calloc(HADC_CT_APPLY_HASH, sizeof(*ct->apply_by_seq));
+    ct->apply_heap = calloc(HADC_CT_APPLY_PENDING_MAX, sizeof(*ct->apply_heap));
+    ct->dump_event_buf = calloc(HADC_CT_DUMP_EVENT_BUF_MAX, sizeof(*ct->dump_event_buf));
+    ct->shadow = calloc(HADC_CT_SHADOW_MAX, sizeof(*ct->shadow));
+    ct->shadow_free = calloc(HADC_CT_SHADOW_MAX, sizeof(*ct->shadow_free));
+    if (!ct->peers || !ct->apply_pending || !ct->apply_free || !ct->apply_by_seq ||
+        !ct->apply_heap || !ct->dump_event_buf || !ct->shadow || !ct->shadow_free) {
+        ct_tables_free(ct);
+        return -1;
+    }
+    for (size_t i = 0; i < HADC_MEMBERS_MAX; i++)
+        ct->peers[i].fd = -1;
+    shadow_hash_init(ct);
+    ct_apply_reset(ct);
+    return 0;
+}
+
+static void ct_tables_free(struct hadc_conntrack *ct)
+{
+    free(ct->peers);
+    free(ct->apply_pending);
+    free(ct->apply_free);
+    free(ct->apply_by_seq);
+    free(ct->apply_heap);
+    free(ct->dump_event_buf);
+    free(ct->shadow);
+    free(ct->shadow_free);
+    ct->peers = NULL;
+}
 
 static void ct_wake(struct hadc_conntrack *ct)
 {
@@ -548,7 +595,7 @@ static void drain_rtnl(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
 /* One linear pass per nesting level replaces the many repeated nla_find()
  * walks in the per-entry parser. 128 slots cover CTA_*, CTA_EXPECT_* and all
  * nested attribute enums used here. */
-#define CT_ATTR_MAP_SIZE 128
+#define CT_ATTR_MAP_SIZE 32 /* covers all CTA_*, CTA_EXPECT_* and nested enums used here */
 typedef struct {
     struct nlattr *by_type[CT_ATTR_MAP_SIZE];
 } ct_attr_map_t;
@@ -653,8 +700,10 @@ static uint32_t apply_seq_hash(uint32_t seq)
 
 static void ct_apply_reset(struct hadc_conntrack *ct)
 {
-    memset(ct->apply_pending, 0, sizeof(ct->apply_pending));
-    memset(ct->apply_by_seq, 0xff, sizeof(ct->apply_by_seq));
+    if (!ct->apply_pending)
+        return;
+    memset(ct->apply_pending, 0, HADC_CT_APPLY_PENDING_MAX * sizeof(*ct->apply_pending));
+    memset(ct->apply_by_seq, 0xff, HADC_CT_APPLY_HASH * sizeof(*ct->apply_by_seq));
     for (size_t i = 0; i < HADC_CT_APPLY_PENDING_MAX; i++)
         ct->apply_free[i] = (uint32_t)i;
     ct->apply_nfree = HADC_CT_APPLY_PENDING_MAX;
@@ -1061,6 +1110,8 @@ static uint32_t ct_tuple_hash(const hadc_ct_entry_v1_t *e)
 
 static void shadow_hash_init(struct hadc_conntrack *ct)
 {
+    if (!ct->shadow)
+        return;
     for (size_t i = 0; i < HADC_CT_SHADOW_HASH; i++)
         ct->shadow_buckets[i] = -1;
     ct->n_shadow = 0;
@@ -1864,6 +1915,10 @@ static void refresh_helper_cache_locked(struct hadc_conntrack *ct, bool nl_helpe
 static void snapshot_config_locked(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
 {
     ct->enabled = ctx->conf.conntrack_sync.enabled;
+    if (ct->enabled && ct_tables_ensure(ct) < 0) {
+        hadc_err("conntrack: cannot allocate sync tables; sync disabled");
+        ct->enabled = false;
+    }
     ct->port = ctx->conf.conntrack_sync.port;
     ct->max_queue_entries = ctx->conf.conntrack_sync.max_queue_entries;
     ct->snapshot_on_connect = ctx->conf.conntrack_sync.snapshot_on_connect;
@@ -2877,9 +2932,8 @@ int hadc_conntrack_init(hadc_ctx_t *ctx)
         return -1;
     }
     pthread_mutex_init(&ct->lock, NULL);
-    for (size_t i = 0; i < HADC_MEMBERS_MAX; i++)
-        ct->peers[i].fd = -1;
-    shadow_hash_init(ct);
+    /* Tables (and their peer fd init) are set up by ct_tables_ensure() when
+     * sync is actually enabled via snapshot_config_locked() below. */
     ct->apply_shadow_pending = false;
     ct->generation = 1;
     ct->last_resync_ms = (uint64_t)hadc_now_ms();
@@ -2941,6 +2995,7 @@ void hadc_conntrack_shutdown(hadc_ctx_t *ctx)
     if (ct->wakefd >= 0)
         close(ct->wakefd);
     pthread_mutex_destroy(&ct->lock);
+    ct_tables_free(ct);
     free(ct);
     ctx->conntrack = NULL;
 }
