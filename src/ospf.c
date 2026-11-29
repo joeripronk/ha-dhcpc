@@ -2388,6 +2388,26 @@ uint64_t hadc_ospf_generation(void)
     return __atomic_load_n(&g_ospf.topo_gen, __ATOMIC_ACQUIRE);
 }
 
+bool hadc_ospf_neighbor_reachable(struct in_addr ip)
+{
+    bool found = false;
+    OSPF_LOCK();
+    for (size_t i = 0; i < g_ospf.n_ifaces && !found; i++) {
+        const ospf_if_t *oi = &g_ospf.ifaces[i];
+        if (oi->addr.s_addr == ip.s_addr) {
+            found = true; /* myself */
+            break;
+        }
+    }
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS && !found; i++) {
+        const ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (n->in_use && n->state >= NSTATE_2WAY && n->ip.s_addr == ip.s_addr)
+            found = true;
+    }
+    OSPF_UNLOCK();
+    return found;
+}
+
 
 static struct in_addr nbr_nexthop_for(uint32_t adv_router)
 {

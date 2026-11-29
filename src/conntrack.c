@@ -1957,26 +1957,28 @@ static void snapshot_config_locked(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
     }
 
     size_t n = 0;
-    for (size_t i = 0; i < ctx->conf.n_members && n < HADC_MEMBERS_MAX; i++) {
-        const hadc_member_t *m = &ctx->conf.members[i];
-        if (!strcmp(m->id, ctx->conf.self))
-            continue;
-        hadc_ct_peer_t *p = &ct->peers[n];
-        bool same = p->in_use && !strcmp(p->id, m->id) && p->addr.s_addr == m->sync_address.s_addr;
-        if (!same) {
-            close_peer(p);
-            memset(p, 0, sizeof(*p));
-            p->fd = -1;
-            snprintf(p->id, sizeof(p->id), "%s", m->id);
-            p->addr = m->sync_address;
+    if (ct->peers) {
+        for (size_t i = 0; i < ctx->conf.n_members && n < HADC_MEMBERS_MAX; i++) {
+            const hadc_member_t *m = &ctx->conf.members[i];
+            if (!strcmp(m->id, ctx->conf.self))
+                continue;
+            hadc_ct_peer_t *p = &ct->peers[n];
+            bool same = p->in_use && !strcmp(p->id, m->id) && p->addr.s_addr == m->sync_address.s_addr;
+            if (!same) {
+                close_peer(p);
+                memset(p, 0, sizeof(*p));
+                p->fd = -1;
+                snprintf(p->id, sizeof(p->id), "%s", m->id);
+                p->addr = m->sync_address;
+            }
+            p->in_use = true;
+            n++;
         }
-        p->in_use = true;
-        n++;
-    }
-    for (size_t i = n; i < HADC_MEMBERS_MAX; i++) {
-        close_peer(&ct->peers[i]);
-        memset(&ct->peers[i], 0, sizeof(ct->peers[i]));
-        ct->peers[i].fd = -1;
+        for (size_t i = n; i < HADC_MEMBERS_MAX; i++) {
+            close_peer(&ct->peers[i]);
+            memset(&ct->peers[i], 0, sizeof(ct->peers[i]));
+            ct->peers[i].fd = -1;
+        }
     }
     ct->n_peers = n;
     refresh_owned_addrs_locked(ct, ctx);

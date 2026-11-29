@@ -25,6 +25,8 @@
 #define HADC_ROUTING_MAX_PREFIXES 64
 #define HADC_ROUTING_MAX_INSTALLED 128
 #define HADC_ROUTING_MAX_KERNEL_ROUTES 1024
+#define HADC_STALE_ROUTE_GRACE_MS 300000
+#define HADC_STALE_ROUTE_MAX 128
 #define ROUTE_IDX_HASH 512
 
 /* Bucket chains over the kernel route snapshot and the to-do list, so
@@ -98,6 +100,21 @@ typedef struct {
 } hadc_routing_state_t;
 
 static hadc_routing_state_t g_rs;
+
+/* Routes that are still in the kernel but no longer wanted are tracked here
+ * before removal: a transient LSDB can briefly make a valid route look stale,
+ * so live-nexthop orphans get a grace period. */
+typedef struct {
+    struct in_addr prefix;
+    unsigned plen;
+    struct in_addr nexthop;
+    uint64_t first_seen_ms;
+    uint64_t last_epoch;
+    bool dead_nexthop;
+    bool valid;
+} hadc_stale_route_t;
+static hadc_stale_route_t g_stale[HADC_STALE_ROUTE_MAX];
+static uint64_t g_stale_epoch;
 
 /* OSPF candidate scan resolves nexthops via SPF and member-id mapping; reuse
  * it until the LSDB or the shared config changes. */
@@ -361,8 +378,10 @@ typedef struct {
  * the gateway and the protocol are recorded: a route in our own RTPROT_OSPF
  * namespace may be replaced when its nexthop changes, while a route owned by
  * anyone else is left alone. */
-static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
+static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max, bool *complete)
 {
+    if (complete)
+        *complete = false;
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0)
         return 0;
@@ -382,6 +401,7 @@ static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
 
     struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
     size_t n = 0;
+    bool truncated = false;
     if (sendto(fd, &req, req.nh.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) > 0) {
         char buf[8192];
         struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
@@ -390,12 +410,21 @@ static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
             ssize_t len = recv(fd, buf, sizeof(buf), 0);
             if (len <= 0)
                 break;
-            for (struct nlmsghdr *nh = (struct nlmsghdr *)buf;
-                 NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
-                if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR)
+            struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+            for (; NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
+                if (nh->nlmsg_type == NLMSG_DONE) {
+                    if (complete)
+                        *complete = !truncated;
                     goto done;
-                if (nh->nlmsg_type != RTM_NEWROUTE || n >= max)
+                }
+                if (nh->nlmsg_type == NLMSG_ERROR)
+                    goto done;
+                if (nh->nlmsg_type != RTM_NEWROUTE)
                     continue;
+                if (n >= max) {
+                    truncated = true;
+                    continue;
+                }
                 struct rtmsg *rt = NLMSG_DATA(nh);
                 if (rt->rtm_family != AF_INET || rt->rtm_table != RT_TABLE_MAIN)
                     continue;
@@ -418,6 +447,10 @@ static size_t kernel_routes_snapshot(hadc_kernel_route_t *out, size_t max)
                 out[n].protocol = rt->rtm_protocol;
                 n++;
             }
+            /* A message split across recv() boundaries is silently dropped by
+             * NLMSG_OK; treat that as an incomplete snapshot too. */
+            if (len > 0 && !NLMSG_OK(nh, (unsigned)len))
+                truncated = true;
         }
     }
 done:
@@ -514,6 +547,8 @@ static bool nexthop_reachable_on_fabric(struct in_addr nh,
             return true;
     return false;
 }
+
+static void drop_orphan_route(const hadc_kernel_route_t *kr, bool dead_nexthop);
 
 static void apply_learned_routes(hadc_ctx_t *ctx)
 {
@@ -621,9 +656,96 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
      * RTPROT_OSPF namespace is stale (e.g. orphaned by a restart) and replaced;
      * routes owned by anyone else are left alone. */
     hadc_kernel_route_t kernel_routes[HADC_ROUTING_MAX_KERNEL_ROUTES];
-    size_t nkernel = nwant ? kernel_routes_snapshot(kernel_routes, HADC_ROUTING_MAX_KERNEL_ROUTES) : 0;
+    bool kernel_snapshot_complete = false;
+    size_t nkernel = kernel_routes_snapshot(kernel_routes, HADC_ROUTING_MAX_KERNEL_ROUTES,
+                                            &kernel_snapshot_complete);
     kernel_route_idx_t kernel_idx;
     kernel_route_idx_build(&kernel_idx, kernel_routes, nkernel);
+
+    /* Self-heal a desynced installed set (e.g. routes removed out of band or
+     * by an earlier reconcile): an entry with no matching kernel route must
+     * not suppress re-installation of its wanted prefix. */
+    for (size_t i = 0; kernel_snapshot_complete && i < g_rs.n_installed; ) {
+        const hadc_routing_installed_t *ins = &g_rs.installed[i];
+        uint32_t b = route_key_hash(ins->prefix, ins->prefixlen, 0);
+        bool present = false;
+        for (int32_t k = kernel_idx.buckets[b]; k >= 0 && !present; k = kernel_idx.next[k]) {
+            const hadc_kernel_route_t *kr = &kernel_routes[k];
+            present = kr->protocol == RTPROT_OSPF &&
+                      kr->prefix.s_addr == ins->prefix.s_addr &&
+                      kr->prefixlen == ins->prefixlen &&
+                      kr->nexthop.s_addr == ins->nexthop.s_addr;
+        }
+        if (!present)
+            g_rs.installed[i] = g_rs.installed[--g_rs.n_installed];
+        else
+            i++;
+    }
+
+    /* RTPROT_OSPF is this backend's namespace. Routes left behind by a
+     * previous instance (restart, graceful exit, removed peer) are invisible
+     * to the executor's manual-route scan and absent from g_rs.installed, so
+     * without this pass they would stay in the kernel forever. */
+    if (!graceful) {
+        uint64_t now = (uint64_t)hadc_now_ms();
+        g_stale_epoch++;
+        for (size_t i = 0; i < nkernel; i++) {
+            const hadc_kernel_route_t *kr = &kernel_routes[i];
+            if (kr->protocol != RTPROT_OSPF || kr->nexthop.s_addr == 0)
+                continue;
+            if (kr->prefixlen == 0 && kr->prefix.s_addr == 0)
+                continue; /* default route is owned by the executor */
+            /* Use the pristine desired set: todo[] entries are invalidated
+             * above when they match an already-installed route. */
+            bool wanted = false;
+            for (size_t j = 0; j < nwant && !wanted; j++)
+                wanted = want[j].prefix.s_addr == kr->prefix.s_addr &&
+                         want[j].prefixlen == kr->prefixlen &&
+                         want[j].nexthop.s_addr == kr->nexthop.s_addr;
+            if (wanted)
+                continue;
+
+            hadc_stale_route_t *st = NULL;
+            for (size_t k = 0; k < HADC_STALE_ROUTE_MAX && !st; k++)
+                if (g_stale[k].valid && g_stale[k].prefix.s_addr == kr->prefix.s_addr &&
+                    g_stale[k].plen == kr->prefixlen &&
+                    g_stale[k].nexthop.s_addr == kr->nexthop.s_addr)
+                    st = &g_stale[k];
+
+            /* Even a dead nexthop may be transient at startup before the first
+             * adjacencies form, so every orphan gets the grace period. */
+            bool live = false;
+            for (size_t j = 0; j < ctx->conf.n_members && !live; j++)
+                live = ctx->conf.members[j].sync_address.s_addr == kr->nexthop.s_addr;
+            if (!live)
+                live = hadc_ospf_neighbor_reachable(kr->nexthop);
+            if (!kernel_snapshot_complete)
+                continue;
+            if (!st) {
+                for (size_t k = 0; k < HADC_STALE_ROUTE_MAX && !st; k++)
+                    if (!g_stale[k].valid)
+                        st = &g_stale[k];
+                if (!st)
+                    continue;
+                memset(st, 0, sizeof(*st));
+                st->prefix = kr->prefix;
+                st->plen = kr->prefixlen;
+                st->nexthop = kr->nexthop;
+                st->first_seen_ms = now;
+                st->valid = true;
+            }
+            st->dead_nexthop = !live;
+            st->last_epoch = g_stale_epoch;
+            if (now - st->first_seen_ms >= HADC_STALE_ROUTE_GRACE_MS) {
+                drop_orphan_route(kr, st->dead_nexthop);
+                st->valid = false;
+            }
+        }
+        /* Forget candidates that disappeared from the kernel or became wanted. */
+        for (size_t k = 0; k < HADC_STALE_ROUTE_MAX; k++)
+            if (g_stale[k].valid && g_stale[k].last_epoch != g_stale_epoch)
+                g_stale[k].valid = false;
+    }
 
     for (size_t j = 0; j < ntodo; j++) {
         if (!todo[j].valid) continue;
@@ -667,6 +789,26 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     /* Post-change drift check: verify the promised set against the kernel and
      * log manual additions/removals through the shared executor verifier. */
     hadc_executor_verify_routes(g_rs.reason);
+}
+
+/* Remove an orphan from the kernel and from the installed set together, so a
+ * later reconcile cannot treat it as already present. */
+static void drop_orphan_route(const hadc_kernel_route_t *kr, bool dead_nexthop)
+{
+    char p[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &kr->prefix, p, sizeof(p));
+    inet_ntop(AF_INET, &kr->nexthop, gw, sizeof(gw));
+    hadc_info("routing: removing orphan OSPF route %s/%u via %s (%s)",
+              p, kr->prefixlen, gw, dead_nexthop ? "dead-nexthop" : "grace-expired");
+    rtmsg_send(RTM_DELROUTE, NLM_F_ACK, kr->prefix, kr->prefixlen, kr->nexthop);
+    for (size_t k = 0; k < g_rs.n_installed; ) {
+        if (g_rs.installed[k].prefix.s_addr == kr->prefix.s_addr &&
+            g_rs.installed[k].prefixlen == kr->prefixlen &&
+            g_rs.installed[k].nexthop.s_addr == kr->nexthop.s_addr)
+            g_rs.installed[k] = g_rs.installed[--g_rs.n_installed];
+        else
+            k++;
+    }
 }
 
 static void backend_apply_local(hadc_ctx_t *ctx, bool want_pub, bool want_def,

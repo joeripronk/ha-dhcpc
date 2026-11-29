@@ -20,6 +20,8 @@ void hadc_ospf_tick(hadc_ctx_t *ctx);
 /* Monotonic topology generation: bumped when the LSDB, neighbors or local
  * fabric change. Callers cache SPF/route results until it changes. */
 uint64_t hadc_ospf_generation(void);
+/* True when an adjacency to this IP is currently 2WAY or better. */
+bool hadc_ospf_neighbor_reachable(struct in_addr ip);
 /* Fast convergence: flush every LSA originated by rid_host (host order,
  * router-id == member sync_address) with MaxAge; no-op when OSPF is off. */
 void hadc_ospf_flush_lsas_of_rid(uint32_t rid_host);
