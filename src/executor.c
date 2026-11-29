@@ -60,6 +60,10 @@ static uint64_t g_last_vip_neigh_collect_ms;
 static uint64_t g_last_audit_ms;
 static uint64_t g_drift_reconciled;
 static int g_last_verify = -1; /* -1 = unverified, 0 = matches, 1 = drift */
+/* Bumped on observed live-state changes; a clean verify records the value it
+ * checked so subsequent no-op applies can skip another full cache dump. */
+static uint64_t g_state_gen;
+static uint64_t g_verified_gen;
 
 /* Routes someone else put in the main table (e.g. `ip route add ...`). We do
  * not delete them; we log when they appear and when they later disappear. */
@@ -430,8 +434,50 @@ static void apply_disable_ipv6(hadc_ctx_t *ctx)
     }
 }
 
+static uint64_t rp_filter_signature(const hadc_ctx_t *ctx)
+{
+    uint64_t h = 1469598103934665603ULL;
+    const char *names[2][HADC_CLUSTER_IF_MAX];
+    size_t counts[2] = { (size_t)!!ctx->conf.interface[0], 0 };
+    names[0][0] = ctx->conf.interface;
+    for (size_t i = 0; i < ctx->conf.cluster.n_ifaces && counts[1] < HADC_CLUSTER_IF_MAX; i++)
+        if (ctx->conf.cluster.ifaces[i].interface[0])
+            names[1][counts[1]++] = ctx->conf.cluster.ifaces[i].interface;
+    for (size_t g = 0; g < 2; g++) {
+        for (size_t i = 0; i < counts[g]; i++) {
+            for (const unsigned char *p = (const unsigned char *)names[g][i]; *p; p++) {
+                h ^= *p;
+                h *= 1099511628211ULL;
+            }
+            h ^= 0xff;
+            h *= 1099511628211ULL;
+        }
+    }
+    for (size_t i = 0; i < ctx->conf.ospf.n_interfaces; i++) {
+        for (const unsigned char *p = (const unsigned char *)ctx->conf.ospf.interfaces[i]; *p; p++) {
+            h ^= *p;
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xff;
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)!!ctx->conf.apply.disable_rp_filter;
+    return h;
+}
+
 static void apply_rp_filter(hadc_ctx_t *ctx)
 {
+    /* Writing ~12 /proc files per apply is wasted on hash-matched no-ops and
+     * would overwrite the saved original values with our own zeros. Key on
+     * the merged fields actually used, not the shared-file digest (a local
+     * overlay change would otherwise be ignored). */
+    static uint64_t applied_sig;
+    static bool applied;
+    uint64_t sig = rp_filter_signature(ctx);
+    if (applied && applied_sig == sig)
+        return;
+    applied = true;
+    applied_sig = sig;
     if (!ctx->conf.apply.disable_rp_filter) {
         restore_rp_filter();
         return;
@@ -2081,6 +2127,8 @@ out:
     nl_cache_drop(&acache);
     nl_cache_drop(&rcache);
     nl_cache_drop(&ncache);
+    if (drift == 0)
+        g_verified_gen = g_state_gen;
     (void)ctx;
     return drift;
 }
@@ -2206,27 +2254,92 @@ int hadc_executor_monitor_start(hadc_ctx_t *ctx)
     return 0;
 }
 
-/* Drain the multicast queue and mark a pending verify; the heartbeat tick
- * acts on it after the debounce interval, so a burst settles first. Our own
- * changes arrive here too — verify then matches and nothing re-applies. */
+/* A neighbor event matters only when it concerns the gateway or a cluster
+ * address; routine ARP/NUD churn from LAN clients must not schedule a full
+ * verify (which dumps link/addr/route/neigh caches). */
+static bool monitor_neigh_relevant(const hadc_ctx_t *ctx, const struct nlmsghdr *nh)
+{
+    size_t hdr = NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(struct ndmsg));
+    if (!ctx || nh->nlmsg_len < hdr)
+        return false;
+    const struct ndmsg *nd = NLMSG_DATA(nh);
+    if (nd->ndm_family != AF_INET)
+        return false;
+    /* off and rem are both relative to the first attribute after ndmsg. */
+    const char *attrs = (const char *)nd + NLMSG_ALIGN(sizeof(*nd));
+    size_t rem = nh->nlmsg_len - hdr;
+    uint32_t dst = 0;
+    for (size_t off = 0; off + sizeof(struct nlattr) <= rem; ) {
+        const struct nlattr *attr = (const struct nlattr *)(attrs + off);
+        size_t alen = attr->nla_len;
+        if (alen < sizeof(struct nlattr) || alen > rem - off)
+            break;
+        if (attr->nla_type == NDA_DST && alen == sizeof(struct nlattr) + sizeof(dst)) {
+            memcpy(&dst, (const char *)attr + sizeof(struct nlattr), sizeof(dst));
+            break;
+        }
+        size_t step = NLMSG_ALIGN(alen);
+        if (step > rem - off)
+            break;
+        off += step;
+    }
+    if (dst == 0)
+        return false;
+    if (ctx->lease.gateway.s_addr == dst)
+        return true;
+    for (size_t i = 0; i < ctx->conf.cluster.n_ifaces; i++) {
+        const hadc_cluster_if_t *ci = &ctx->conf.cluster.ifaces[i];
+        for (size_t j = 0; j < ci->n_addrs; j++)
+            if (ci->addrs[j].address.s_addr == dst)
+                return true;
+    }
+    return false;
+}
+
+/* Drain the multicast queue and mark only the work the events actually imply;
+ * the maintenance tick acts after the debounce interval so a burst settles. */
 static void monitor_ready(hadc_ctx_t *ctx, int fd)
 {
     char buf[4096];
-    bool got = false;
+    bool full = false, neigh = false;
 
     /* Drain off-lock: a multicast burst must not block apply/audit callers
      * that need the maintenance mutex. */
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
-        if (n > 0) { got = true; continue; }
+        if (n > 0) {
+            for (struct nlmsghdr *nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, (unsigned)n);
+                 nh = NLMSG_NEXT(nh, n)) {
+                switch (nh->nlmsg_type) {
+                case RTM_NEWLINK: case RTM_DELLINK:
+                case RTM_NEWADDR: case RTM_DELADDR:
+                case RTM_NEWROUTE: case RTM_DELROUTE:
+                    full = true;
+                    break;
+                case RTM_NEWNEIGH: case RTM_DELNEIGH:
+                    if (monitor_neigh_relevant(ctx, nh))
+                        neigh = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+            continue;
+        }
         if (n < 0 && errno == EINTR) continue;
         break;
     }
-    if (!got)
+    if (!full && !neigh)
         return;
     hadc_maint_lock();
-    g_mon_pending = true;
-    if (ctx && ctx->conf.cluster.neighbor_sync &&
+    if (full || neigh) {
+        g_state_gen++;
+        /* Gateway/VIP neighbor changes can break forwarding (gateway MAC
+         * binding), so they still need the fast drift-repair path; unrelated
+         * LAN churn does not set 'neigh' and is ignored. */
+        g_mon_pending = true;
+    }
+    if ((full || neigh) && ctx && ctx->conf.cluster.neighbor_sync &&
         (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING))
         g_vip_neigh_pending = true;
     hadc_maint_unlock();
@@ -2266,8 +2379,15 @@ int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired, const ch
         sizeof(g_applied.config_hash))) {
         /* The memo says applied — but it is a fast path, not the truth: an
          * external manager (netifd reload, ip addr flush) may have removed
-         * what we applied. Verify against live state before declaring a
-         * no-op. */
+         * what we applied. A live-state verification is still required unless
+         * nothing (monitor event or our own mutation) changed since the last
+         * clean verify; audit re-checks on its own 30 s cadence regardless. */
+        if (g_last_verify == 0 && g_verified_gen == g_state_gen) {
+            g_applied_ok = true;
+            hadc_dbg("executor: desired state still verified (no delta, reason=%s)", reason);
+            hadc_maint_unlock();
+            return 0;
+        }
         int v = verify_desired(ctx, desired, &g_applied);
         g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
         if (v == 0) {
@@ -2758,6 +2878,7 @@ out:
      * comparing an unapplied desired would report bogus drift and clobber the
      * last good verification result. */
     if (mutated) {
+        g_state_gen++; /* our own changes invalidated the last clean verify */
         int v = verify_desired(ctx, desired, prev);
         g_last_verify = v < 0 ? -1 : (v > 0 ? 1 : 0);
         if (v > 0)

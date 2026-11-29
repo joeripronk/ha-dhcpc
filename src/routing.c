@@ -99,6 +99,26 @@ typedef struct {
 
 static hadc_routing_state_t g_rs;
 
+/* OSPF candidate scan resolves nexthops via SPF and member-id mapping; reuse
+ * it until the LSDB or the shared config changes. */
+static uint64_t g_cand_gen = UINT64_MAX;
+static char g_cand_conf_sha[65];
+static hadc_routing_default_candidate_t g_cand_cache[HADC_ROUTING_MAX_CANDIDATES];
+static size_t g_cand_n;
+
+static size_t routing_default_candidates(hadc_ctx_t *ctx)
+{
+    uint64_t gen = hadc_ospf_generation();
+    if (g_cand_gen != gen || strcmp(g_cand_conf_sha, ctx->conf.sha256) != 0) {
+        g_cand_n = hadc_ospf_default_candidates(ctx, g_cand_cache, HADC_ROUTING_MAX_CANDIDATES);
+        g_cand_gen = gen;
+        snprintf(g_cand_conf_sha, sizeof(g_cand_conf_sha), "%s", ctx->conf.sha256);
+    }
+    if (g_cand_n)
+        memcpy(g_rs.remote_cands, g_cand_cache, g_cand_n * sizeof(g_cand_cache[0]));
+    return g_cand_n;
+}
+
 static bool local_master_alive(hadc_ctx_t *ctx)
 {
     if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)
@@ -941,8 +961,7 @@ void hadc_routing_reconcile(hadc_ctx_t *ctx, const char *reason)
     update_local_candidate(ctx);
 
     /* Refresh fabric-learned default candidates from native OSPF LSDB. */
-    uint64_t cand_gen = hadc_ospf_generation();
-    g_rs.n_remote_cands = hadc_ospf_default_candidates(ctx, g_rs.remote_cands, HADC_ROUTING_MAX_CANDIDATES);
+    g_rs.n_remote_cands = routing_default_candidates(ctx);
 
     /* Desired advertisements: local owned prefixes only, edge-only. Never publish
      * backup routes; withdraw default-route advertisement while on backup.
@@ -1000,10 +1019,9 @@ void hadc_routing_reconcile(hadc_ctx_t *ctx, const char *reason)
     backend_apply(ctx, want_pub, want_def, prev_bgw, g_rs.reason);
     hadc_ospf_originate(ctx, &g_rs.public_ip32, want_pub, want_def, NULL, 0);
     /* tick (hello/FSM/LSDB/SPF) runs on the OSPF thread, not the main loop */
-    /* Origination only touches our own LSAs, which candidate scanning skips.
-     * Rescan only if an LSDB change raced in from the OSPF thread meanwhile. */
-    if (hadc_ospf_generation() != cand_gen)
-        g_rs.n_remote_cands = hadc_ospf_default_candidates(ctx, g_rs.remote_cands, HADC_ROUTING_MAX_CANDIDATES);
+    /* Origination only touches our own LSAs, which candidate scanning skips;
+     * the cache rebuilds here only if an LSDB change raced in meanwhile. */
+    g_rs.n_remote_cands = routing_default_candidates(ctx);
     if (prev_bgw.s_addr != g_rs.backup_gw.s_addr) {
         char oldgw[INET_ADDRSTRLEN] = "0.0.0.0", cur[INET_ADDRSTRLEN] = "0.0.0.0";
         if (prev_bgw.s_addr)

@@ -173,11 +173,25 @@ static int persist_write_file(const char *path, const char *json)
 typedef struct {
     char *path;
     char *json;
+    uint64_t gen;
 } persist_write_req_t;
+
+/* Bursts of role/lease/OSPF events can queue many full snapshots. Only the
+ * newest one needs to reach disk: superseded tasks are dropped by the worker.
+ * The lock keeps snapshot construction and generation claim in the same order
+ * when the main loop and the maintenance worker save concurrently. */
+static uint64_t g_save_gen;
+static pthread_mutex_t g_save_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void persist_write_task(void *arg)
 {
     persist_write_req_t *r = arg;
+    if (r->gen != __atomic_load_n(&g_save_gen, __ATOMIC_ACQUIRE)) {
+        free(r->path);
+        free(r->json);
+        free(r);
+        return;
+    }
     /* No caller consumes hadc_persist_save()'s result, so surface the failure
      * here (persist_write_file also logs the specific reason). */
     if (persist_write_file(r->path, r->json) != 0) {
@@ -191,28 +205,40 @@ static void persist_write_task(void *arg)
 
 int hadc_persist_save(hadc_ctx_t *ctx)
 {
+    pthread_mutex_lock(&g_save_lock);
     char *json = persist_build_json(ctx);
-    if (!json)
+    if (!json) {
+        pthread_mutex_unlock(&g_save_lock);
         return -1;
+    }
+    uint64_t gen = __atomic_fetch_add(&g_save_gen, 1, __ATOMIC_ACQ_REL) + 1;
     if (hadc_maint_running()) {
         /* Offload the fsync/rename to the maintenance worker; the serialized
          * snapshot above is already consistent, so ordering is preserved. */
         persist_write_req_t *r = calloc(1, sizeof(*r));
         if (!r) {
             free(json);
+            pthread_mutex_unlock(&g_save_lock);
             return -1;
         }
         r->path = strdup(g_path);
         r->json = json;
+        r->gen = gen;
         if (!r->path || hadc_maint_post_fn(persist_write_task, r) != 0) {
+            /* Post failed after gen was claimed: write synchronously so this
+             * snapshot is not lost to an older queued task being skipped. */
             free(r->path);
-            free(r->json);
             free(r);
-            return -1;
+            int rc = persist_write_file(g_path, json);
+            free(json);
+            pthread_mutex_unlock(&g_save_lock);
+            return rc;
         }
+        pthread_mutex_unlock(&g_save_lock);
         return 0;
     }
     int rc = persist_write_file(g_path, json);
     free(json);
+    pthread_mutex_unlock(&g_save_lock);
     return rc;
 }

@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 
 #include <errno.h>
+#include <linux/filter.h>
 #include <linux/if_packet.h>
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
@@ -35,6 +36,46 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+/* Kernel-side receive filter: IPv4 UDP to our DHCP port, with one VLAN tag.
+ * Without it every frame on the WAN interface wakes the event loop. */
+static void
+lpf_attach_filter(int fd)
+{
+    static struct sock_filter prog[] = {
+        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),                 /* ethertype */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 3, 0),    /* plain IPv4 -> pc5 */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_8021Q, 0, 20),/* VLAN else reject */
+        BPF_STMT(BPF_LDX | BPF_K, 18),                          /* X = IP offset with VLAN */
+        BPF_STMT(BPF_JMP | BPF_JA, 1),                          /* -> pc6 */
+        BPF_STMT(BPF_LDX | BPF_K, 14),                          /* X = IP offset without VLAN */
+        BPF_STMT(BPF_LD | BPF_K, 0),
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* ip version/IHL at X */
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xf0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x40, 0, 13),       /* IPv4 else reject */
+        BPF_STMT(BPF_LD | BPF_K, 9),
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* ip protocol at X+9 */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 10),/* UDP else reject */
+        BPF_STMT(BPF_LD | BPF_K, 0),
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),                 /* IHL again */
+        BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x0f),
+        BPF_STMT(BPF_ALU | BPF_MUL | BPF_K, 4),
+        BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),                /* + IP offset */
+        BPF_STMT(BPF_ALU | BPF_ADD | BPF_K, 2),                /* UDP dport offset */
+        BPF_STMT(BPF_MISC | BPF_TAX, 0),                       /* X = dport offset */
+        BPF_STMT(BPF_LD | BPF_K, 0),                           /* A = 0: IND uses X+A */
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),                 /* dport at X */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, LOCAL_PORT, 1, 0),  /* accept -> pc24 */
+        BPF_STMT(BPF_RET | BPF_K, 0),
+        BPF_STMT(BPF_RET | BPF_K, (uint32_t)~0U)
+    };
+    static struct sock_fprog filter = {
+        .len = sizeof(prog) / sizeof(prog[0]),
+        .filter = prog
+    };
+    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof(filter)) < 0)
+        warning("cannot attach DHCP receive filter: %m");
+}
 
 static int
 lpf_open(struct interface_info *info)
@@ -100,10 +141,11 @@ if_register_receive(struct interface_info *info)
 {
 	int flag = 1, sz;
 
-	info->rfdesc = lpf_open(info);
+    info->rfdesc = lpf_open(info);
+    lpf_attach_filter(info->rfdesc);
 
-	/*
-	 * Set immediate mode so that reads return as soon as a packet
+    /*
+     * Set immediate mode so that reads return as soon as a packet
 	 * comes in, rather than waiting for the input buffer to fill
 	 * with packets.
 	 */
@@ -185,9 +227,6 @@ receive_packet(struct interface_info *interface, unsigned char *buf,
 	unsigned ihl, udp_dport;
 	ssize_t n, off, dlen;
 
-	(void)buf;
-	(void)len;
-
 	/* One whole Ethernet frame per read on an AF_PACKET socket. */
 	n = read(interface->rfdesc, frame, sizeof(frame));
 	if (n <= 0) {
@@ -228,6 +267,11 @@ receive_packet(struct interface_info *interface, unsigned char *buf,
 	{
 		size_t plen = (size_t)n - (size_t)off - (size_t)dlen;
 		const struct dhcp_packet *p = (const struct dhcp_packet *)(frame + off + dlen);
+
+		/* The caller's buffer is sized for a normal DHCP packet. A crafted
+		 * oversized UDP datagram must never be copied into it. */
+		if (plen > len)
+			return (0);
 
 		/* Drop BOOTP/DHCP replies not addressed to our hardware
 		 * address. This filters misdirected traffic (e.g. repeated

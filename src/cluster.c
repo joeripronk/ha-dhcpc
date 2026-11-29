@@ -63,6 +63,12 @@ static struct sockaddr_in g_bound; /* what udp_fd is bound to (rebind check) */
  * hot tick needs no fcntl/close pair. Guarded by hb_lock. */
 static int g_hb_fd = -1;
 static uint64_t g_fd_gen; /* incremented on every rebind */
+/* Gateway-MAC observation dumps link+neighbor caches: run it on a slow cadence,
+ * but immediately when the gateway, role or lease version changes. */
+static uint64_t g_last_gw_mac_ms;
+static uint32_t g_last_gw_mac_gw;
+static uint64_t g_last_gw_mac_lease_ver;
+static int g_last_gw_mac_role = -1;
 
 static void propagate_role(hadc_ctx_t *ctx);
 static bool beats(const hadc_member_t *a, const char *b_id, int b_prio);
@@ -1425,8 +1431,8 @@ static bool master_is_alive(hadc_ctx_t *ctx, const char *id)
         return false;
     if (!strcmp(id, ctx->conf.self))
         return true;
-    const hadc_peer_t *p = peer_entry(ctx, id);
-    return p && p->alive;
+    int idx = member_index(ctx, id); /* one scan, then index-aligned peers[] */
+    return idx >= 0 && (size_t)idx < HADC_MEMBERS_MAX && ctx->peers[idx].alive;
 }
 
 /* (priority, ties by lowest node id) ordering from plan §4: does a outrank
@@ -1474,10 +1480,8 @@ static const hadc_member_t *election_winner(hadc_ctx_t *ctx)
         const hadc_member_t *m = &ctx->conf.members[i];
         bool live = !strcmp(m->id, ctx->conf.self);
 
-        if (!live) {
-            const hadc_peer_t *p = peer_entry(ctx, m->id);
-            live = p && p->alive;
-        }
+        if (!live)
+            live = ctx->peers[i].alive;
         if (!live)
             continue;
         if (!best || beats(m, best->id, best->priority))
@@ -1654,15 +1658,26 @@ void hadc_cluster_gateway_mac_refresh(hadc_ctx_t *ctx)
     /* Runs on the maintenance worker; snapshot the fields the main loop also
      * writes under hb_lock before doing the (slow) netlink observation. */
     HB_LOCK(ctx);
-    bool is_master = (ctx->role == HADC_ROLE_MASTER);
+    hadc_role_t role_snap = ctx->role;
+    bool is_master = (role_snap == HADC_ROLE_MASTER);
     hadc_lease_t lease_snap = ctx->lease;
     bool standalone = (ctx->conf.n_members == 0);
     HB_UNLOCK(ctx);
     if (!is_master || lease_snap.gateway.s_addr == 0)
         return;
+    uint64_t now = (uint64_t)hadc_now_ms();
+    bool key_changed = lease_snap.gateway.s_addr != g_last_gw_mac_gw ||
+                       lease_snap.version != g_last_gw_mac_lease_ver ||
+                       (int)role_snap != g_last_gw_mac_role;
+    if (!key_changed && now - g_last_gw_mac_ms < 30000)
+        return;
     uint8_t mac[HADC_MAC_LEN];
     if (hadc_executor_observe_gw_mac(ctx, mac) != 0)
         return;
+    g_last_gw_mac_ms = now;
+    g_last_gw_mac_gw = lease_snap.gateway.s_addr;
+    g_last_gw_mac_lease_ver = lease_snap.version;
+    g_last_gw_mac_role = (int)role_snap;
     if (lease_snap.gw_mac_valid && hadc_mac_equal(lease_snap.gw_mac, mac))
         return;
     HB_LOCK(ctx);
@@ -1779,8 +1794,8 @@ void hadc_cluster_elect_check(hadc_ctx_t *ctx)
         const hadc_peer_t *p;
         if (!strcmp(ctx->conf.members[i].id, ctx->conf.self))
             continue;
-        p = peer_entry(ctx, ctx->conf.members[i].id);
-        if (!p || !p->alive)
+        p = &ctx->peers[i];
+        if (!p->alive)
             all_alive = false;
     }
     timeout_path = ctx->conf.cluster.cluster_timeout_ms > 0 &&
@@ -1796,8 +1811,8 @@ void hadc_cluster_elect_check(hadc_ctx_t *ctx)
         const hadc_peer_t *p;
         if (!strcmp(m->id, ctx->conf.self))
             continue;
-        p = peer_entry(ctx, m->id);
-        if (!p || !p->alive)
+        p = &ctx->peers[i];
+        if (!p->alive)
             continue; /* not visible: cannot vote in its absence */
         if (beats(m, winner, wprio)) {
             wprio = m->priority;
@@ -1814,10 +1829,10 @@ void hadc_cluster_elect_check(hadc_ctx_t *ctx)
         const hadc_peer_t *p;
         if (!strcmp(ctx->conf.members[i].id, ctx->conf.self))
             continue;
-        p = peer_entry(ctx, ctx->conf.members[i].id);
-        if (p && p->alive && !strcmp(p->master_view, ctx->conf.members[i].id) && (strcmp(p->role_view, "master")==0 || strcmp(p->role_view, "promoting")==0))
+        p = &ctx->peers[i];
+        if (p->alive && !strcmp(p->master_view, ctx->conf.members[i].id) && (strcmp(p->role_view, "master")==0 || strcmp(p->role_view, "promoting")==0))
             return;
-        if (p && p->alive && strcmp(p->role_view, "slave") != 0 && strcmp(p->role_view, "demoting") != 0)
+        if (p->alive && strcmp(p->role_view, "slave") != 0 && strcmp(p->role_view, "demoting") != 0)
             return;
     }
 
@@ -1885,8 +1900,8 @@ static bool cluster_all_others_demoted(hadc_ctx_t *ctx)
 
         if (!strcmp(m->id, ctx->conf.self))
             continue;
-        p = peer_entry(ctx, m->id);
-        if (!p || !p->alive)
+        p = &ctx->peers[i];
+        if (!p->alive)
             continue;
         if (!strcmp(p->role_view, "master") || !strcmp(p->role_view, "promoting") || (!strcmp(p->master_view, m->id) && strcmp(p->role_view, "slave") && strcmp(p->role_view, "demoting"))) {
             char m2[256];

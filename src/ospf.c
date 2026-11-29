@@ -171,6 +171,10 @@ typedef struct {
         struct in_addr nh;
     } spf_cache[OSPF_MAX_LSAS + OSPF_MAX_NEIGHBORS + 1];
     size_t spf_ncache;
+    /* Self-originated prefixes, rebuilt with the SPF cache per generation. */
+    struct { uint32_t pfx, mask; } self_prefixes[1024];
+    size_t n_self_prefixes;
+    uint64_t self_prefix_gen;
     uint32_t lsa_seq;
     time_t last_hello_sent;
     time_t last_self_orig;
@@ -352,6 +356,7 @@ int hadc_ospf_init(hadc_ctx_t *ctx)
     memset(&g_ospf, 0, sizeof(g_ospf));
     g_ospf.lsa_index_gen = UINT64_MAX;
     g_ospf.spf_gen = UINT64_MAX;
+    g_ospf.self_prefix_gen = UINT64_MAX;
     g_ospf.fd = -1;
     g_ospf.ctx = ctx;
     g_ospf.enabled = ctx->conf.routing.enabled;
@@ -2602,10 +2607,11 @@ size_t hadc_ospf_default_candidates(hadc_ctx_t *ctx, hadc_routing_default_candid
     return r;
 }
 
-static bool is_self_originated_prefix(struct in_addr pfx, struct in_addr mask)
+static void ospf_self_prefixes_rebuild_locked(void)
 {
+    g_ospf.n_self_prefixes = 0;
     for (size_t i = 0; i < g_ospf.n_lsas; i++) {
-        ospf_lsa_t *e = &g_ospf.lsdb[i];
+        const ospf_lsa_t *e = &g_ospf.lsdb[i];
         if (!e->valid || !e->self)
             continue;
         if (e->hdr.type == OSPF_LSA_ROUTER && e->body_len >= 4) {
@@ -2615,20 +2621,34 @@ static bool is_self_originated_prefix(struct in_addr pfx, struct in_addr mask)
             size_t off = 4;
             for (uint16_t li = 0; li < nlinks && off + 12 <= e->body_len; li++, off += 12) {
                 if (e->body[off + 8] != 3) continue;
-                struct in_addr id, data;
-                memcpy(&id, e->body + off, 4);
-                memcpy(&data, e->body + off + 4, 4);
-                if (id.s_addr == pfx.s_addr && data.s_addr == mask.s_addr)
-                    return true;
+                if (g_ospf.n_self_prefixes >= sizeof(g_ospf.self_prefixes) /
+                    sizeof(g_ospf.self_prefixes[0]))
+                    break;
+                memcpy(&g_ospf.self_prefixes[g_ospf.n_self_prefixes].pfx,
+                       e->body + off, 4);
+                memcpy(&g_ospf.self_prefixes[g_ospf.n_self_prefixes].mask,
+                       e->body + off + 4, 4);
+                g_ospf.n_self_prefixes++;
             }
-        } else if (e->hdr.type == OSPF_LSA_AS_EXTERNAL && e->body_len >= 8) {
-            struct in_addr epfx, emask;
-            epfx.s_addr = e->hdr.id;
-            memcpy(&emask, e->body, 4);
-            if (epfx.s_addr == pfx.s_addr && emask.s_addr == mask.s_addr)
-                return true;
+        } else if (e->hdr.type == OSPF_LSA_AS_EXTERNAL && e->body_len >= 8 &&
+                   g_ospf.n_self_prefixes < sizeof(g_ospf.self_prefixes) /
+                   sizeof(g_ospf.self_prefixes[0])) {
+            g_ospf.self_prefixes[g_ospf.n_self_prefixes].pfx = e->hdr.id;
+            memcpy(&g_ospf.self_prefixes[g_ospf.n_self_prefixes].mask, e->body, 4);
+            g_ospf.n_self_prefixes++;
         }
     }
+    g_ospf.self_prefix_gen = __atomic_load_n(&g_ospf.topo_gen, __ATOMIC_ACQUIRE);
+}
+
+static bool is_self_originated_prefix(struct in_addr pfx, struct in_addr mask)
+{
+    if (g_ospf.self_prefix_gen != __atomic_load_n(&g_ospf.topo_gen, __ATOMIC_ACQUIRE))
+        ospf_self_prefixes_rebuild_locked();
+    for (size_t i = 0; i < g_ospf.n_self_prefixes; i++)
+        if (g_ospf.self_prefixes[i].pfx == pfx.s_addr &&
+            g_ospf.self_prefixes[i].mask == mask.s_addr)
+            return true;
     return false;
 }
 

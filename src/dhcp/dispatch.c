@@ -173,9 +173,16 @@ dispatch_step(void)
 	if (nfds == 0)
 		return;
 
-	fds = calloc((size_t)nfds, sizeof(struct pollfd));
-	if (fds == NULL)
-		error("Can't allocate poll structures.");
+    /* Protocol fds are few (one per interface plus the route watch): reuse a
+     * static array instead of allocating on every epoll callback. */
+    static struct pollfd static_fds[128];
+    if (nfds <= (int)(sizeof(static_fds) / sizeof(static_fds[0]))) {
+        fds = static_fds;
+    } else {
+        fds = calloc((size_t)nfds, sizeof(struct pollfd));
+        if (fds == NULL)
+            error("Can't allocate poll structures.");
+    }
 
 	/* Set up the descriptors to be polled. */
 	i = 0;
@@ -198,7 +205,8 @@ dispatch_step(void)
 	if (count == -1) {
 		if (errno != EAGAIN && errno != EINTR)
 			error("poll: %m");
-		free(fds);
+		if (fds != static_fds)
+			free(fds);
 		return;
 	}
 
@@ -242,8 +250,9 @@ dispatch_step(void)
 		}
 		i++;
 	}
-	interfaces_invalidated = 0;
-	free(fds);
+    interfaces_invalidated = 0;
+    if (fds != static_fds)
+        free(fds);
 }
 
 /*

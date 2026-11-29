@@ -59,7 +59,7 @@
 #define HADC_CT_APPLY_HASH 16384 /* power of two, >= 2 * pending slots */
 #define HADC_CT_APPLY_ACK_MS 1000
 #define HADC_CT_APPLY_MAX_RETRIES 3
-#define HADC_CT_DUMP_EVENT_BUF_MAX 2048
+#define HADC_CT_DUMP_EVENT_BUF_MAX 8192 /* survive bursts during a full dump */
 /* A master's DELETE may be its own local teardown during a handoff, not a
  * global flow end. Keep the replica state this long so a promoting node can
  * still install it; prune_shadow() expires it afterwards. */
@@ -544,16 +544,37 @@ static void drain_rtnl(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
 #define HADC_NLA_DATA(nla) ((void *)((char *)(nla) + HADC_NLA_HDRLEN))
 #define HADC_NLA_DATALEN(nla) ((int)(nla)->nla_len - HADC_NLA_HDRLEN)
 
-static struct nlattr *nla_find(struct nlattr *head, int len, int type)
+
+/* One linear pass per nesting level replaces the many repeated nla_find()
+ * walks in the per-entry parser. 128 slots cover CTA_*, CTA_EXPECT_* and all
+ * nested attribute enums used here. */
+#define CT_ATTR_MAP_SIZE 128
+typedef struct {
+    struct nlattr *by_type[CT_ATTR_MAP_SIZE];
+} ct_attr_map_t;
+
+static void ct_attr_map_build(ct_attr_map_t *map, struct nlattr *head, int len)
 {
+    memset(map, 0, sizeof(*map));
     for (struct nlattr *n = head; HADC_NLA_OK(n, len); ) {
-        if ((n->nla_type & NLA_TYPE_MASK) == (uint16_t)type) return n;
-        int _sz = NLA_ALIGN(n->nla_len);
-        len -= _sz;
-        n = (struct nlattr *)((char *)n + _sz);
+        uint16_t t = n->nla_type & NLA_TYPE_MASK;
+        if (t < CT_ATTR_MAP_SIZE && !map->by_type[t])
+            map->by_type[t] = n;
+        int sz = NLA_ALIGN(n->nla_len);
+        if (sz > len)
+            break;
+        len -= sz;
+        n = (struct nlattr *)((char *)n + sz);
     }
-    return NULL;
 }
+
+static ct_attr_map_t ct_attr_map(const struct nlattr *attr, int len)
+{
+    ct_attr_map_t map;
+    ct_attr_map_build(&map, (struct nlattr *)attr, len);
+    return map;
+}
+
 static uint32_t nla_get_u32(const struct nlattr *n)
 {
     uint32_t v = 0;
@@ -806,22 +827,24 @@ static int parse_tuple_v4(struct nlattr *tuple,uint32_t *sip,uint16_t *sp,uint8_
 {
     if(!tuple) return -1;
     uint8_t prnum = proto ? *proto : 0;
-    struct nlattr *ta=(struct nlattr*)HADC_NLA_DATA(tuple); int tl=HADC_NLA_DATALEN(tuple);
-    struct nlattr *ipn=nla_find(ta,tl,CTA_TUPLE_IP), *prn=nla_find(ta,tl,CTA_TUPLE_PROTO);
-    if(ipn){ struct nlattr *ia=(struct nlattr*)HADC_NLA_DATA(ipn); int il=HADC_NLA_DATALEN(ipn);
-        const struct nlattr *v4s=nla_find(ia,il,CTA_IP_V4_SRC), *v4d=nla_find(ia,il,CTA_IP_V4_DST);
+    ct_attr_map_t tm = ct_attr_map(HADC_NLA_DATA(tuple), HADC_NLA_DATALEN(tuple));
+    struct nlattr *ipn = tm.by_type[CTA_TUPLE_IP], *prn = tm.by_type[CTA_TUPLE_PROTO];
+    if(ipn){
+        ct_attr_map_t im = ct_attr_map(HADC_NLA_DATA(ipn), HADC_NLA_DATALEN(ipn));
+        const struct nlattr *v4s=im.by_type[CTA_IP_V4_SRC], *v4d=im.by_type[CTA_IP_V4_DST];
         if(v4s&&HADC_NLA_DATALEN(v4s)>=4&&sip) memcpy(sip,HADC_NLA_DATA(v4s),4);
         if(v4d&&HADC_NLA_DATALEN(v4d)>=4&&dip) memcpy(dip,HADC_NLA_DATA(v4d),4);
     }
-    if(prn){ struct nlattr *pa=(struct nlattr*)HADC_NLA_DATA(prn); int pl=HADC_NLA_DATALEN(prn);
-        const struct nlattr *num=nla_find(pa,pl,CTA_PROTO_NUM);
+    if(prn){
+        ct_attr_map_t pm = ct_attr_map(HADC_NLA_DATA(prn), HADC_NLA_DATALEN(prn));
+        const struct nlattr *num=pm.by_type[CTA_PROTO_NUM];
         if(num){ prnum = nla_get_u8(num); if(proto) *proto = prnum; }
         if(prnum==IPPROTO_ICMP){
-            const struct nlattr *id=nla_find(pa,pl,CTA_PROTO_ICMP_ID), *ty=nla_find(pa,pl,CTA_PROTO_ICMP_TYPE), *co=nla_find(pa,pl,CTA_PROTO_ICMP_CODE);
+            const struct nlattr *id=pm.by_type[CTA_PROTO_ICMP_ID], *ty=pm.by_type[CTA_PROTO_ICMP_TYPE], *co=pm.by_type[CTA_PROTO_ICMP_CODE];
             if(id&&sp) *sp=nla_get_u16(id);
             if(dp){ uint8_t t=ty?nla_get_u8(ty):0, c=co?nla_get_u8(co):0; *dp = htons((uint16_t)((t<<8)|c)); }
         } else {
-            const struct nlattr *spr=nla_find(pa,pl,CTA_PROTO_SRC_PORT), *dpr=nla_find(pa,pl,CTA_PROTO_DST_PORT);
+            const struct nlattr *spr=pm.by_type[CTA_PROTO_SRC_PORT], *dpr=pm.by_type[CTA_PROTO_DST_PORT];
             if(spr&&sp) *sp=nla_get_u16(spr);
             if(dpr&&dp) *dp=nla_get_u16(dpr);
         }
@@ -835,29 +858,30 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
     if(is_del)*is_del=false;
     if(ct_id)*ct_id=0;
     if((int)nh->nlmsg_len < (int)NLMSG_LENGTH(sizeof(struct nfgenmsg))) return false;
-    struct nfgenmsg *nf=NLMSG_DATA(nh); if(nf->nfgen_family!=AF_INET) return false;
+    const struct nfgenmsg *nf=NLMSG_DATA(nh); if(nf->nfgen_family!=AF_INET) return false;
     uint16_t mtype = nh->nlmsg_type & 0x00ff;
     uint8_t subsys = (uint8_t)(nh->nlmsg_type >> 8);
     bool is_exp = (subsys == NFNL_SUBSYS_CTNETLINK_EXP);
     if (is_del) *is_del = is_exp ? (mtype == IPCTNL_MSG_EXP_DELETE) : (mtype == IPCTNL_MSG_CT_DELETE);
     out->ct_kind = is_exp ? 1 : 0;
-    struct nlattr *attr=(struct nlattr*)((char*)nf+NLMSG_ALIGN(sizeof(*nf)));
+    const struct nlattr *attr=(const struct nlattr*)((const char*)nf+NLMSG_ALIGN(sizeof(*nf)));
     int alen=NLMSG_PAYLOAD(nh, sizeof(*nf));
 
-    const struct nlattr *idn = nla_find(attr, alen, CTA_ID);
+    ct_attr_map_t top = ct_attr_map(attr, alen);
+    const struct nlattr *idn = top.by_type[CTA_ID];
     if (ct_id && idn) *ct_id = ntohl(nla_get_u32(idn));
 
     if (out->ct_kind == 1) {
         /* expectation: master/tuple/mask/timeout/helper/zone/class/flags/nat */
-        struct nlattr *exp_tuple=nla_find(attr,alen,CTA_EXPECT_TUPLE);
-        struct nlattr *exp_mask=nla_find(attr,alen,CTA_EXPECT_MASK);
-        struct nlattr *exp_master=nla_find(attr,alen,CTA_EXPECT_MASTER);
-        const struct nlattr *exp_help=nla_find(attr,alen,CTA_EXPECT_HELP_NAME);
-        const struct nlattr *exp_timeout=nla_find(attr,alen,CTA_EXPECT_TIMEOUT);
-        const struct nlattr *exp_zone=nla_find(attr,alen,CTA_EXPECT_ZONE);
-        const struct nlattr *exp_class=nla_find(attr,alen,CTA_EXPECT_CLASS);
-        const struct nlattr *exp_flags=nla_find(attr,alen,CTA_EXPECT_FLAGS);
-        const struct nlattr *exp_id=nla_find(attr,alen,CTA_EXPECT_ID);
+        struct nlattr *exp_tuple=top.by_type[CTA_EXPECT_TUPLE];
+        struct nlattr *exp_mask=top.by_type[CTA_EXPECT_MASK];
+        struct nlattr *exp_master=top.by_type[CTA_EXPECT_MASTER];
+        const struct nlattr *exp_help=top.by_type[CTA_EXPECT_HELP_NAME];
+        const struct nlattr *exp_timeout=top.by_type[CTA_EXPECT_TIMEOUT];
+        const struct nlattr *exp_zone=top.by_type[CTA_EXPECT_ZONE];
+        const struct nlattr *exp_class=top.by_type[CTA_EXPECT_CLASS];
+        const struct nlattr *exp_flags=top.by_type[CTA_EXPECT_FLAGS];
+        const struct nlattr *exp_id=top.by_type[CTA_EXPECT_ID];
         if (ct_id && exp_id) *ct_id = ntohl(nla_get_u32(exp_id));
         /* tuple is the expected flow */
         if(!exp_tuple && !exp_master) return false;
@@ -888,50 +912,57 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
         return true;
     }
 
-    struct nlattr *orig=nla_find(attr,alen,CTA_TUPLE_ORIG), *repl=nla_find(attr,alen,CTA_TUPLE_REPLY);
+    struct nlattr *orig=top.by_type[CTA_TUPLE_ORIG], *repl=top.by_type[CTA_TUPLE_REPLY];
     if(!orig||!repl) return false;
     uint8_t proto=0;
     (void)parse_tuple_v4(orig,&out->orig_src,&out->orig_sport,&proto,&out->orig_dst,&out->orig_dport);
     out->proto = proto;
     (void)parse_tuple_v4(repl,&out->repl_src,&out->repl_sport,&proto,&out->repl_dst,&out->repl_dport);
-    const struct nlattr *st=nla_find(attr,alen,CTA_STATUS), *to=nla_find(attr,alen,CTA_TIMEOUT), *mk=nla_find(attr,alen,CTA_MARK), *zn=nla_find(attr,alen,CTA_ZONE);
-    struct nlattr *pi=nla_find(attr,alen,CTA_PROTOINFO), *hp=nla_find(attr,alen,CTA_HELP);
-    struct nlattr *nats=nla_find(attr,alen,CTA_NAT_SRC), *natd=nla_find(attr,alen,CTA_NAT_DST);
-    struct nlattr *sao=nla_find(attr,alen,CTA_SEQ_ADJ_ORIG), *sar=nla_find(attr,alen,CTA_SEQ_ADJ_REPLY);
+    const struct nlattr *st=top.by_type[CTA_STATUS], *to=top.by_type[CTA_TIMEOUT], *mk=top.by_type[CTA_MARK], *zn=top.by_type[CTA_ZONE];
+    struct nlattr *pi=top.by_type[CTA_PROTOINFO], *hp=top.by_type[CTA_HELP];
+    struct nlattr *nats=top.by_type[CTA_NAT_SRC], *natd=top.by_type[CTA_NAT_DST];
+    struct nlattr *sao=top.by_type[CTA_SEQ_ADJ_ORIG], *sar=top.by_type[CTA_SEQ_ADJ_REPLY];
     if(st) out->status=ntohl(nla_get_u32(st));
     if(to) out->timeout_s=ntohl(nla_get_u32(to));
     if(mk) out->mark=ntohl(nla_get_u32(mk));
     if(zn) out->zone=ntohl(nla_get_u32(zn));
-    if(pi){ struct nlattr *pia=(struct nlattr*)HADC_NLA_DATA(pi); int pil=HADC_NLA_DATALEN(pi);
-        struct nlattr *tcp=nla_find(pia,pil,CTA_PROTOINFO_TCP);
-        if(tcp){ struct nlattr *ta=(struct nlattr*)HADC_NLA_DATA(tcp); int tl=HADC_NLA_DATALEN(tcp);
-            const struct nlattr *state=nla_find(ta,tl,CTA_PROTOINFO_TCP_STATE); if(state) out->tcp_state=nla_get_u8(state); }
+    if(pi){
+        ct_attr_map_t pim = ct_attr_map(HADC_NLA_DATA(pi), HADC_NLA_DATALEN(pi));
+        struct nlattr *tcp=pim.by_type[CTA_PROTOINFO_TCP];
+        if(tcp){
+            ct_attr_map_t tm = ct_attr_map(HADC_NLA_DATA(tcp), HADC_NLA_DATALEN(tcp));
+            const struct nlattr *state=tm.by_type[CTA_PROTOINFO_TCP_STATE];
+            if(state) out->tcp_state=nla_get_u8(state);
+        }
     }
     if(out->status & IPS_NAT_MASK) out->flags|=1;
     if(nats || natd || sao || sar) out->flags |= 1; /* explicit NAT/seqadj implies NAT */
     if(out->status & IPS_ASSURED) out->flags|=4;
-    if(hp){ struct nlattr *ha=(struct nlattr*)HADC_NLA_DATA(hp); int hl=HADC_NLA_DATALEN(hp);
-        const struct nlattr *name=nla_find(ha,hl,CTA_HELP_NAME);
+    if(hp){
+        ct_attr_map_t hm = ct_attr_map(HADC_NLA_DATA(hp), HADC_NLA_DATALEN(hp));
+        const struct nlattr *name=hm.by_type[CTA_HELP_NAME];
         if(name){ int dl=HADC_NLA_DATALEN(name); if(dl>0){ char nb[32]; int c=dl<31?dl:31; memcpy(nb,HADC_NLA_DATA(name),c); nb[c]='\0'; if(strstr(nb,"sip")){ out->helper_id=1; out->flags|=2; } } }
     }
     /* parse NAT manip and seqadj details for replication/apply */
     if (nats) {
-        struct nlattr *na=(struct nlattr*)HADC_NLA_DATA(nats); int nl=HADC_NLA_DATALEN(nats);
-        const struct nlattr *ip=nla_find(na,nl,CTA_NAT_V4_MINIP);
-        struct nlattr *pn=nla_find(na,nl,CTA_NAT_PROTO);
+        ct_attr_map_t nm = ct_attr_map(HADC_NLA_DATA(nats), HADC_NLA_DATALEN(nats));
+        const struct nlattr *ip=nm.by_type[CTA_NAT_V4_MINIP];
+        struct nlattr *pn=nm.by_type[CTA_NAT_PROTO];
         if (ip && HADC_NLA_DATALEN(ip)>=4) { memcpy(&out->nat_src_ip, HADC_NLA_DATA(ip), 4); out->flags |= 0x10; }
-        if (pn) { struct nlattr *pa=(struct nlattr*)HADC_NLA_DATA(pn); int pl=HADC_NLA_DATALEN(pn);
-            const struct nlattr *pmin=nla_find(pa,pl,CTA_PROTONAT_PORT_MIN);
+        if (pn) {
+            ct_attr_map_t pm = ct_attr_map(HADC_NLA_DATA(pn), HADC_NLA_DATALEN(pn));
+            const struct nlattr *pmin=pm.by_type[CTA_PROTONAT_PORT_MIN];
             if (pmin) { out->nat_src_port = nla_get_u16(pmin); out->flags |= 0x10; }
         }
     }
     if (natd) {
-        struct nlattr *na=(struct nlattr*)HADC_NLA_DATA(natd); int nl=HADC_NLA_DATALEN(natd);
-        const struct nlattr *ip=nla_find(na,nl,CTA_NAT_V4_MINIP);
-        struct nlattr *pn=nla_find(na,nl,CTA_NAT_PROTO);
+        ct_attr_map_t nm = ct_attr_map(HADC_NLA_DATA(natd), HADC_NLA_DATALEN(natd));
+        const struct nlattr *ip=nm.by_type[CTA_NAT_V4_MINIP];
+        struct nlattr *pn=nm.by_type[CTA_NAT_PROTO];
         if (ip && HADC_NLA_DATALEN(ip)>=4) { memcpy(&out->nat_dst_ip, HADC_NLA_DATA(ip), 4); out->flags |= 0x20; }
-        if (pn) { struct nlattr *pa=(struct nlattr*)HADC_NLA_DATA(pn); int pl=HADC_NLA_DATALEN(pn);
-            const struct nlattr *pmin=nla_find(pa,pl,CTA_PROTONAT_PORT_MIN);
+        if (pn) {
+            ct_attr_map_t pm = ct_attr_map(HADC_NLA_DATA(pn), HADC_NLA_DATALEN(pn));
+            const struct nlattr *pmin=pm.by_type[CTA_PROTONAT_PORT_MIN];
             if (pmin) { out->nat_dst_port = nla_get_u16(pmin); out->flags |= 0x20; }
         }
     }
@@ -964,16 +995,16 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
         return false;
     }
     if (sao) {
-        struct nlattr *sa=(struct nlattr*)HADC_NLA_DATA(sao); int sl=HADC_NLA_DATALEN(sao);
-        const struct nlattr *cp=nla_find(sa,sl,CTA_SEQADJ_CORRECTION_POS), *ob=nla_find(sa,sl,CTA_SEQADJ_OFFSET_BEFORE), *oa=nla_find(sa,sl,CTA_SEQADJ_OFFSET_AFTER);
+        ct_attr_map_t sm = ct_attr_map(HADC_NLA_DATA(sao), HADC_NLA_DATALEN(sao));
+        const struct nlattr *cp=sm.by_type[CTA_SEQADJ_CORRECTION_POS], *ob=sm.by_type[CTA_SEQADJ_OFFSET_BEFORE], *oa=sm.by_type[CTA_SEQADJ_OFFSET_AFTER];
         if (cp) out->seqadj_orig_correction_pos = ntohl(nla_get_u32(cp));
         if (ob) out->seqadj_orig_offset_before = (int32_t)ntohl(nla_get_u32(ob));
         if (oa) out->seqadj_orig_offset_after = (int32_t)ntohl(nla_get_u32(oa));
         if (cp || ob || oa) out->flags |= 0x40;
     }
     if (sar) {
-        struct nlattr *sa=(struct nlattr*)HADC_NLA_DATA(sar); int sl=HADC_NLA_DATALEN(sar);
-        const struct nlattr *cp=nla_find(sa,sl,CTA_SEQADJ_CORRECTION_POS), *ob=nla_find(sa,sl,CTA_SEQADJ_OFFSET_BEFORE), *oa=nla_find(sa,sl,CTA_SEQADJ_OFFSET_AFTER);
+        ct_attr_map_t sm = ct_attr_map(HADC_NLA_DATA(sar), HADC_NLA_DATALEN(sar));
+        const struct nlattr *cp=sm.by_type[CTA_SEQADJ_CORRECTION_POS], *ob=sm.by_type[CTA_SEQADJ_OFFSET_BEFORE], *oa=sm.by_type[CTA_SEQADJ_OFFSET_AFTER];
         if (cp) out->seqadj_repl_correction_pos = ntohl(nla_get_u32(cp));
         if (ob) out->seqadj_repl_offset_before = (int32_t)ntohl(nla_get_u32(ob));
         if (oa) out->seqadj_repl_offset_after = (int32_t)ntohl(nla_get_u32(oa));
