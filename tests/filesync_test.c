@@ -92,8 +92,7 @@ static void test_thread(void)
     if (fl >= 0)
         fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
     g_fs.listen_fd = lfd;
-    for (size_t i = 0; i < HFS_MAX_CONN; i++)
-        g_fs.conns[i].fd = -1;
+    CHECK(fs_resize_conns() == 0);
     g_fs.inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     g_fs.stop = 0;
 
@@ -264,7 +263,7 @@ static void test_pipeline(const char *master_dir, const char *slave_dir)
     CHECK(utimensat(AT_FDCWD, src, want, 0) == 0);
 
     hfs_meta_t m;
-    CHECK(stat_meta(src, &m));
+    CHECK(stat_meta(src, &m, NULL, 0));
     strcpy(m.path, target); /* the path is interpreted on the slave */
 
     int sv[2];
@@ -340,7 +339,7 @@ static void test_meta_only(const char *dir)
     slave.conf.filesync.n_paths = 1;
 
     hfs_meta_t before, after;
-    CHECK(stat_meta(target, &before));
+    CHECK(stat_meta(target, &before, NULL, 0));
     after = before;
     after.mode = 0600;
     after.mtime_ns = 1700000000000000000LL;
@@ -360,6 +359,8 @@ static void test_meta_only(const char *dir)
     memset(&sc, 0, sizeof(sc));
     mc.fd = sv[0];
     sc.fd = sv[1];
+    mc.view = calloc(HFS_MAX_FILES, sizeof(*mc.view));
+    CHECK(mc.view != NULL);
     mc.view[0] = before;
     mc.n_view = 1;
 
@@ -392,8 +393,32 @@ static void test_meta_only(const char *dir)
     unlink(target);
 }
 
+/* Pool is 2 slots per cluster member and carries live slots across resizes. */
+static void test_pool_resize(void)
+{
+    hadc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    g_fs.ctx = &ctx;
+    ctx.conf.n_members = 2;
+    CHECK(fs_resize_conns() == 0 && g_fs.n_conns == 4);
+    g_fs.conns[0].fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(g_fs.conns[0].fd >= 0);
+    ctx.conf.n_members = 5;
+    CHECK(fs_resize_conns() == 0 && g_fs.n_conns == 10);
+    CHECK(g_fs.conns[0].fd >= 0); /* live connection carried over */
+    ctx.conf.n_members = 1;
+    CHECK(fs_resize_conns() == 0 && g_fs.n_conns == 2);
+    CHECK(g_fs.conns[0].fd >= 0);
+    close(g_fs.conns[0].fd);
+    g_fs.conns[0].fd = -1;
+}
+
 int main(void)
 {
+    g_fs.local = calloc(HFS_MAX_FILES, sizeof(*g_fs.local));
+    g_fs.scratch = calloc(HFS_MAX_FILES, sizeof(*g_fs.scratch));
+    CHECK(g_fs.local != NULL && g_fs.scratch != NULL);
+
     char dir[] = "/tmp/hadc-filesync-XXXXXX";
     char mdir[] = "/tmp/hadc-fsync-master-XXXXXX";
     char sdir[] = "/tmp/hadc-fsync-slave-XXXXXX";
@@ -401,6 +426,7 @@ int main(void)
     CHECK(mkdtemp(mdir) != NULL);
     CHECK(mkdtemp(sdir) != NULL);
 
+    test_pool_resize();
     test_thread();
     test_dedupe();
     test_overflow();

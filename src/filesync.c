@@ -72,7 +72,11 @@
 #define HFS_MAX_FRAME 65536
 #define HFS_MAX_FILE (16u * 1024u * 1024u)
 #define HFS_MAX_FILES 256
-#define HFS_MAX_CONN 8
+/* Two slots per cluster member: one inbound (master) and one outbound
+ * (slave). The pool is sized at init and on config change, and clamped so a
+ * malformed member count cannot exhaust memory. */
+#define HFS_CONN_PER_NODE 2
+#define HFS_MAX_CONN 64
 /* Per-connection pending buffer: one max-size file plus headroom. Exceeding
  * it disconnects that slave rather than growing memory without bound. */
 #define HFS_PENDING_MAX_BYTES (2u * HFS_MAX_FILE)
@@ -146,8 +150,9 @@ typedef struct {
     bool have_hdr;
     recv_file_t file;
 
-    /* peer view (master side, filled by HFS_VIEW) */
-    hfs_meta_t view[HFS_MAX_FILES];
+    /* peer view (master side, filled by HFS_VIEW); allocated on demand so
+     * idle slots do not each carry a 256-entry array */
+    hfs_meta_t *view;
     size_t n_view;
 
     /* outbound buffered-write state */
@@ -171,11 +176,17 @@ typedef struct {
     bool started;
     volatile sig_atomic_t stop;
     pthread_t thread;
-    fs_conn_t conns[HFS_MAX_CONN];
 
-    /* master's last known state of the local synced files */
-    hfs_meta_t local[HFS_MAX_FILES];
+    /* pool sized to 2 * conf.n_members; see fs_resize_conns() */
+    fs_conn_t *conns;
+    size_t n_conns;
+    struct pollfd *pfds;
+    int *conn_idx;
+
+    /* reusable scan buffers: no ~280 KB stack arrays in the worker */
+    hfs_meta_t *local;  /* master's last known local snapshot */
     size_t n_local;
+    hfs_meta_t *scratch; /* current scan, reused every pass */
 } filesync_t;
 
 static filesync_t g_fs;
@@ -272,11 +283,17 @@ static bool content_equal(const hfs_meta_t *a, const hfs_meta_t *b)
     return a->size == b->size && !strcmp(a->sha, b->sha);
 }
 
-static bool meta_equal(const hfs_meta_t *a, const hfs_meta_t *b)
+/* Attribute tuple: both the change test and the hash cache key. */
+static bool attrs_equal(const hfs_meta_t *a, const hfs_meta_t *b)
 {
-    return content_equal(a, b) && a->mode == b->mode && a->uid == b->uid &&
+    return a->size == b->size && a->mode == b->mode && a->uid == b->uid &&
            a->gid == b->gid && a->mtime_ns == b->mtime_ns &&
            a->atime_ns == b->atime_ns;
+}
+
+static bool meta_equal(const hfs_meta_t *a, const hfs_meta_t *b)
+{
+    return content_equal(a, b) && attrs_equal(a, b);
 }
 
 static size_t meta_index(const hfs_meta_t *list, size_t n, const char *path)
@@ -315,11 +332,32 @@ static bool read_all(int fd, uint8_t *buf, size_t len)
     return true;
 }
 
-/* Hash one regular file and fill its metadata tuple. fstat both before and
- * after the read: if a write (or a chmod/chown/touch) lands while we hash,
- * retry so the digest and the attributes describe the same file version. */
-static bool stat_meta(const char *path, hfs_meta_t *m)
+/* Fill one metadata tuple. If the attribute tuple matches a cached entry,
+ * reuse its digest without reading the file — an idle scan of a large tree
+ * then allocates nothing. A same-mtime content rewrite is the accepted rare
+ * miss. Otherwise hash the bytes, checking fstat before/after so the digest
+ * and attributes describe the same version of the file. */
+static bool stat_meta(const char *path, hfs_meta_t *m,
+                      const hfs_meta_t *cache, size_t n_cache)
 {
+    struct stat st;
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) ||
+        (uint64_t)st.st_size > HFS_MAX_FILE)
+        return false;
+    hfs_meta_t probe;
+    probe.size = (uint32_t)st.st_size;
+    probe.mode = (uint32_t)(st.st_mode & 07777);
+    probe.uid = (uint32_t)st.st_uid;
+    probe.gid = (uint32_t)st.st_gid;
+    probe.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    probe.atime_ns = (int64_t)st.st_atim.tv_sec * 1000000000LL + st.st_atim.tv_nsec;
+    size_t j = cache ? meta_index(cache, n_cache, path) : n_cache;
+    if (j < n_cache && attrs_equal(&probe, &cache[j])) {
+        *m = cache[j];
+        snprintf(m->path, sizeof(m->path), "%s", path);
+        return true;
+    }
+
     for (int attempt = 0; attempt < 3; attempt++) {
         int fd = open_for_hash(path);
         if (fd < 0)
@@ -352,11 +390,10 @@ static bool stat_meta(const char *path, hfs_meta_t *m)
             free(data);
             continue;
         }
-        if (hadc_config_sha256_bytes(data, (size_t)after.st_size, m->sha) != 0) {
-            free(data);
-            return false;
-        }
+        bool hashed = hadc_config_sha256_bytes(data, (size_t)after.st_size, m->sha) == 0;
         free(data);
+        if (!hashed)
+            return false;
         snprintf(m->path, sizeof(m->path), "%s", path);
         m->size = (uint32_t)after.st_size;
         m->mode = (uint32_t)(after.st_mode & 07777);
@@ -370,14 +407,15 @@ static bool stat_meta(const char *path, hfs_meta_t *m)
 }
 
 static size_t collect_path(const char *base, bool recursive,
-                           hfs_meta_t *out, size_t cap, size_t *n)
+                           hfs_meta_t *out, size_t cap, size_t *n,
+                           const hfs_meta_t *cache, size_t n_cache)
 {
     struct stat st;
     if (lstat(base, &st) < 0)
         return 0;
     if (S_ISREG(st.st_mode)) {
         hfs_meta_t m;
-        if (*n < cap && stat_meta(base, &m))
+        if (*n < cap && stat_meta(base, &m, cache, n_cache))
             out[(*n)++] = m;
         return 0;
     }
@@ -400,9 +438,9 @@ static size_t collect_path(const char *base, bool recursive,
             continue;
         if (S_ISDIR(cs.st_mode)) {
             if (recursive)
-                collect_path(child, true, out, cap, n);
+                collect_path(child, true, out, cap, n, cache, n_cache);
         } else if (S_ISREG(cs.st_mode)) {
-            collect_path(child, recursive, out, cap, n);
+            collect_path(child, recursive, out, cap, n, cache, n_cache);
         }
     }
     closedir(d);
@@ -419,7 +457,8 @@ static size_t collect_files(hfs_meta_t *out, size_t cap)
         return 0;
     for (size_t i = 0; i < ctx->conf.filesync.n_paths && n < cap; i++) {
         const char *p = ctx->conf.filesync.paths[i];
-        collect_path(p, p[strlen(p) - 1] == '/', out, cap, &n);
+        collect_path(p, p[strlen(p) - 1] == '/', out, cap, &n,
+                     g_fs.local, g_fs.n_local);
     }
     return n;
 }
@@ -478,19 +517,19 @@ static void fs_stage_frame(fs_conn_t *c, uint8_t type, const void *payload, uint
 }
 
 /* Queue an update. A previous pending update for the same path is dropped,
- * so a rapid sequence of changes collapses to the newest state. Returns false
- * when the buffer cap would be exceeded; the caller then disconnects. */
-static bool conn_enqueue(fs_conn_t *c, hfs_up_kind_t kind, const hfs_meta_t *m,
-                         const uint8_t *data, size_t len)
+ * so a rapid sequence of changes collapses to the newest state. `take`
+ * transfers ownership of `data` to the queue, avoiding a second large copy.
+ * Returns false when a cap would be exceeded; the caller then disconnects. */
+static bool conn_enqueue_ex(fs_conn_t *c, hfs_up_kind_t kind, const hfs_meta_t *m,
+                            uint8_t *data, size_t len, bool take)
 {
     for (hfs_update_t **pp = &c->pending; *pp; pp = &(*pp)->next) {
         if (!strcmp((*pp)->meta.path, m->path)) {
             hfs_update_t *old = *pp;
             if (old->kind == HFS_UP_FILE && kind == HFS_UP_META) {
-                /* Keep the pending full transfer but refresh its metadata:
-                 * the BEGIN frame must describe the newest state, and the
-                 * content bytes are about to be replaced anyway. */
-                old->meta = *m;
+                old->meta = *m; /* keep the pending bytes, refresh BEGIN meta */
+                if (take)
+                    free(data);
                 return true;
             }
             *pp = old->next;
@@ -502,20 +541,30 @@ static bool conn_enqueue(fs_conn_t *c, hfs_up_kind_t kind, const hfs_meta_t *m,
         }
     }
     if (c->pending_items >= HFS_PENDING_MAX_ITEMS ||
-        len > HFS_PENDING_MAX_BYTES - c->pending_bytes)
+        len > HFS_PENDING_MAX_BYTES - c->pending_bytes) {
+        if (take)
+            free(data);
         return false;
+    }
     hfs_update_t *u = calloc(1, sizeof(*u));
-    if (!u)
+    if (!u) {
+        if (take)
+            free(data);
         return false;
+    }
     u->kind = kind;
     u->meta = *m;
     if (len) {
-        u->data = malloc(len);
-        if (!u->data) {
-            free(u);
-            return false;
+        if (take) {
+            u->data = data;
+        } else {
+            u->data = malloc(len);
+            if (!u->data) {
+                free(u);
+                return false;
+            }
+            memcpy(u->data, data, len);
         }
-        memcpy(u->data, data, len);
     }
     u->len = len;
     u->next = c->pending;
@@ -523,6 +572,19 @@ static bool conn_enqueue(fs_conn_t *c, hfs_up_kind_t kind, const hfs_meta_t *m,
     c->pending_items++;
     c->pending_bytes += len;
     return true;
+}
+
+static bool conn_enqueue(fs_conn_t *c, hfs_up_kind_t kind, const hfs_meta_t *m,
+                         const uint8_t *data, size_t len)
+{
+    return conn_enqueue_ex(c, kind, m, (uint8_t *)data, len, false);
+}
+
+/* Hand a freshly read file buffer straight to the queue without copying. */
+static bool conn_enqueue_owned(fs_conn_t *c, const hfs_meta_t *m,
+                               uint8_t *data, size_t len)
+{
+    return conn_enqueue_ex(c, HFS_UP_FILE, m, data, len, true);
 }
 
 /* Stage the next frame for a connection. One file's BEGIN/CHUNK...END (or a
@@ -666,6 +728,7 @@ static void conn_close(fs_conn_t *c)
         close(c->fd);
     conn_reset_frame(c);
     free(c->file.data);
+    free(c->view);
     for (hfs_update_t *u = c->pending; u; ) {
         hfs_update_t *next = u->next;
         free(u->data);
@@ -849,6 +912,14 @@ static void conn_frame(fs_conn_t *c, const hfs_hdr_t *h, const uint8_t *payload)
         json_error_t jerr;
         json_t *arr = payload ? json_loadb((const char *)payload, h->len, 0, &jerr) : NULL;
         if (arr && json_is_array(arr)) {
+            if (!c->view) {
+                c->view = calloc(HFS_MAX_FILES, sizeof(*c->view));
+                if (!c->view) {
+                    json_decref(arr);
+                    conn_close(c);
+                    return;
+                }
+            }
             size_t idx;
             json_t *item;
             c->n_view = 0;
@@ -922,7 +993,7 @@ static void conn_read(fs_conn_t *c)
 static void fs_queue_to_all(const hfs_meta_t *m, hfs_up_kind_t kind,
                             const uint8_t *data, size_t len)
 {
-    for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+    for (size_t i = 0; i < g_fs.n_conns; i++) {
         fs_conn_t *c = &g_fs.conns[i];
         if (c->fd < 0 || c->outbound || c->connecting)
             continue;
@@ -947,8 +1018,8 @@ static bool fs_queue_file(fs_conn_t *c, const hfs_meta_t *m)
         return true;
     }
     close(fd);
-    bool ok = conn_enqueue(c, HFS_UP_FILE, m, data, m->size);
-    free(data);
+    /* The queue takes ownership: one 16 MB buffer, not buffer + copy. */
+    bool ok = conn_enqueue_owned(c, m, data, m->size);
     if (!ok) {
         hadc_warn("filesync: peer buffer overflow, disconnecting");
         conn_close(c);
@@ -958,7 +1029,7 @@ static bool fs_queue_file(fs_conn_t *c, const hfs_meta_t *m)
 
 static void fs_queue_file_to_all(const hfs_meta_t *m)
 {
-    for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+    for (size_t i = 0; i < g_fs.n_conns; i++) {
         fs_conn_t *c = &g_fs.conns[i];
         if (c->fd >= 0 && !c->outbound && !c->connecting)
             fs_queue_file(c, m);
@@ -982,7 +1053,7 @@ static bool fs_queue_meta(fs_conn_t *c, const hfs_meta_t *m)
 
 static void fs_queue_meta_to_all(const hfs_meta_t *m)
 {
-    for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+    for (size_t i = 0; i < g_fs.n_conns; i++) {
         fs_conn_t *c = &g_fs.conns[i];
         if (c->fd >= 0 && !c->outbound && !c->connecting)
             fs_queue_meta(c, m);
@@ -993,7 +1064,7 @@ static void fs_queue_meta_to_all(const hfs_meta_t *m)
  * only the differences — including deletes for files the slave still has. */
 static void fs_diff_into_conn(fs_conn_t *c)
 {
-    hfs_meta_t now[HFS_MAX_FILES];
+    hfs_meta_t *now = g_fs.scratch;
     size_t n = collect_files(now, HFS_MAX_FILES);
     for (size_t i = 0; i < n; i++) {
         size_t j = meta_index(c->view, c->n_view, now[i].path);
@@ -1019,7 +1090,7 @@ static void fs_diff_into_conn(fs_conn_t *c)
  * deltas to every connected slave. */
 static void fs_on_local_change(void)
 {
-    hfs_meta_t now[HFS_MAX_FILES];
+    hfs_meta_t *now = g_fs.scratch;
     size_t n = collect_files(now, HFS_MAX_FILES);
     for (size_t i = 0; i < n; i++) {
         size_t j = meta_index(g_fs.local, g_fs.n_local, now[i].path);
@@ -1052,13 +1123,13 @@ static bool fs_dial_master(void)
     const hadc_member_t *m = member_by_id(ctx, id);
     if (!m || m->sync_address.s_addr == 0)
         return false;
-    size_t slot = HFS_MAX_CONN;
-    for (size_t i = 0; i < HFS_MAX_CONN; i++)
+    size_t slot = g_fs.n_conns;
+    for (size_t i = 0; i < g_fs.n_conns; i++)
         if (g_fs.conns[i].fd < 0) {
             slot = i;
             break;
         }
-    if (slot == HFS_MAX_CONN)
+    if (slot == g_fs.n_conns)
         return false;
 
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -1084,7 +1155,7 @@ static bool fs_dial_master(void)
 /* Called once the nonblocking connect completes successfully. */
 static void fs_send_view(fs_conn_t *c)
 {
-    hfs_meta_t files[HFS_MAX_FILES];
+    hfs_meta_t *files = g_fs.scratch;
     size_t n = collect_files(files, HFS_MAX_FILES);
     json_t *arr = json_array();
     if (!arr)
@@ -1122,10 +1193,10 @@ static void accept_peers(int lfd)
                 continue;
             return; /* EAGAIN or error */
         }
-        size_t slot = HFS_MAX_CONN;
-        for (size_t i = 0; i < HFS_MAX_CONN; i++)
+        size_t slot = g_fs.n_conns;
+        for (size_t i = 0; i < g_fs.n_conns; i++)
             if (g_fs.conns[i].fd < 0) { slot = i; break; }
-        if (!is_configured_peer(g_fs.ctx, from.sin_addr) || slot == HFS_MAX_CONN) {
+        if (!is_configured_peer(g_fs.ctx, from.sin_addr) || slot == g_fs.n_conns) {
             close(cfd);
             continue;
         }
@@ -1158,6 +1229,46 @@ static void read_inotify(int fd)
     }
 }
 
+/* Size the connection pool to 2 * cluster members, at init and whenever a
+ * config reload changes the member count. Existing connections are carried
+ * over; dropped slots are closed. Poll arrays are resized with the pool. */
+static int fs_resize_conns(void)
+{
+    hadc_ctx_t *ctx = g_fs.ctx;
+    size_t want = ctx ? ctx->conf.n_members * HFS_CONN_PER_NODE : 0;
+    if (want < 2)
+        want = 2;
+    if (want > HFS_MAX_CONN)
+        want = HFS_MAX_CONN;
+    if (g_fs.conns && want == g_fs.n_conns)
+        return 0;
+
+    fs_conn_t *next = calloc(want, sizeof(*next));
+    struct pollfd *pfds = calloc(2 + want, sizeof(*pfds));
+    int *idx = calloc(2 + want, sizeof(*idx));
+    if (!next || !pfds || !idx) {
+        free(next);
+        free(pfds);
+        free(idx);
+        return -1;
+    }
+    for (size_t i = 0; i < want; i++)
+        next[i].fd = -1;
+    size_t keep = want < g_fs.n_conns ? want : g_fs.n_conns;
+    for (size_t i = 0; i < keep; i++)
+        next[i] = g_fs.conns[i];
+    for (size_t i = keep; i < g_fs.n_conns && g_fs.conns[i].fd >= 0; i++)
+        conn_close(&g_fs.conns[i]);
+    free(g_fs.conns);
+    free(g_fs.pfds);
+    free(g_fs.conn_idx);
+    g_fs.conns = next;
+    g_fs.n_conns = want;
+    g_fs.pfds = pfds;
+    g_fs.conn_idx = idx;
+    return 0;
+}
+
 /* ---------- event loop ---------- */
 
 static void *fs_thread(void *arg)
@@ -1165,8 +1276,10 @@ static void *fs_thread(void *arg)
     (void)arg;
     hadc_ctx_t *ctx = g_fs.ctx;
     while (!g_fs.stop) {
-        struct pollfd pfds[2 + HFS_MAX_CONN];
-        int conn_idx[2 + HFS_MAX_CONN];
+        if (ctx && fs_resize_conns() != 0)
+            hadc_warn("filesync: cannot resize connection pool");
+        struct pollfd *pfds = g_fs.pfds;
+        int *conn_idx = g_fs.conn_idx;
         size_t np = 0;
         pfds[np].fd = g_fs.listen_fd;
         pfds[np].events = POLLIN;
@@ -1176,7 +1289,7 @@ static void *fs_thread(void *arg)
             pfds[np].events = POLLIN;
             conn_idx[np++] = -1;
         }
-        for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+        for (size_t i = 0; i < g_fs.n_conns; i++) {
             fs_conn_t *c = &g_fs.conns[i];
             if (c->fd < 0)
                 continue;
@@ -1191,7 +1304,7 @@ static void *fs_thread(void *arg)
         if (ctx && !is_master(ctx) && ctx->conf.filesync.enabled &&
             now_ms() >= g_retry_at_ms) {
             bool have = false;
-            for (size_t i = 0; i < HFS_MAX_CONN; i++)
+            for (size_t i = 0; i < g_fs.n_conns; i++)
                 if (g_fs.conns[i].outbound && g_fs.conns[i].fd >= 0)
                     have = true;
             if (!have) {
@@ -1241,7 +1354,7 @@ static void *fs_thread(void *arg)
                 conn_read(c);
         }
     }
-    for (size_t i = 0; i < HFS_MAX_CONN; i++)
+    for (size_t i = 0; i < g_fs.n_conns; i++)
         if (g_fs.conns[i].fd >= 0)
             conn_close(&g_fs.conns[i]);
     return NULL;
@@ -1280,8 +1393,16 @@ int hadc_filesync_init(hadc_ctx_t *ctx)
     if (fl >= 0)
         fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     g_fs.listen_fd = fd;
-    for (size_t i = 0; i < HFS_MAX_CONN; i++)
-        g_fs.conns[i].fd = -1;
+    g_fs.local = calloc(HFS_MAX_FILES, sizeof(*g_fs.local));
+    g_fs.scratch = calloc(HFS_MAX_FILES, sizeof(*g_fs.scratch));
+    if (!g_fs.local || !g_fs.scratch || fs_resize_conns() != 0) {
+        hadc_warn("filesync: cannot allocate worker buffers");
+        free(g_fs.local); g_fs.local = NULL;
+        free(g_fs.scratch); g_fs.scratch = NULL;
+        close(fd);
+        g_fs.listen_fd = -1;
+        return -1;
+    }
 
     int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (ino >= 0) {
@@ -1311,6 +1432,11 @@ int hadc_filesync_init(hadc_ctx_t *ctx)
             close(ino);
             g_fs.inotify_fd = -1;
         }
+        free(g_fs.conns); g_fs.conns = NULL; g_fs.n_conns = 0;
+        free(g_fs.pfds); g_fs.pfds = NULL;
+        free(g_fs.conn_idx); g_fs.conn_idx = NULL;
+        free(g_fs.local); g_fs.local = NULL;
+        free(g_fs.scratch); g_fs.scratch = NULL;
         return -1;
     }
     g_fs.started = true;
@@ -1333,5 +1459,15 @@ void hadc_filesync_shutdown(void)
         close(g_fs.inotify_fd);
         g_fs.inotify_fd = -1;
     }
+    for (size_t i = 0; i < g_fs.n_conns; i++) {
+        if (g_fs.conns[i].fd >= 0)
+            conn_close(&g_fs.conns[i]);
+        free(g_fs.conns[i].view);
+    }
+    free(g_fs.conns); g_fs.conns = NULL; g_fs.n_conns = 0;
+    free(g_fs.pfds); g_fs.pfds = NULL;
+    free(g_fs.conn_idx); g_fs.conn_idx = NULL;
+    free(g_fs.local); g_fs.local = NULL;
+    free(g_fs.scratch); g_fs.scratch = NULL;
     g_fs.started = false;
 }
