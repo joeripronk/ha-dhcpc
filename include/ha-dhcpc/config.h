@@ -19,6 +19,8 @@
 #ifndef HA_DHCPC_CONFIG_H
 #define HA_DHCPC_CONFIG_H
 
+#define HADC_SYNC_PATH_MAX 16
+
 #include <jansson.h>
 
 #include "log.h"
@@ -131,6 +133,22 @@ typedef struct {
         bool dhcp_disable_ipv6;
         bool disable_rp_filter;        /* disable rp_filter on managed ifaces (default on for seamless takeover) */
     } apply;
+    /* keepalived-style control scripts: generic plus per-state overrides */
+    struct {
+        char generic[HADC_PATH_MAX];
+        char master[HADC_PATH_MAX];
+        char backup[HADC_PATH_MAX];
+        char fault[HADC_PATH_MAX];
+        char stop[HADC_PATH_MAX];
+    } notify;
+    /* master -> slave file/directory replication (trailing '/' = recursive) */
+    struct {
+        bool enabled;
+        uint16_t port;
+        uint32_t interval_s;
+        char paths[HADC_SYNC_PATH_MAX][HADC_PATH_MAX];
+        size_t n_paths;
+    } filesync;
     struct {
         hadc_shutdown_action_t sigint_action;
         hadc_shutdown_action_t sigterm_action;

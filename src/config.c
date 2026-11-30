@@ -944,6 +944,71 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
         }
         if (get_bool(a, "disable_rp_filter", &out->apply.disable_rp_filter, true)) goto derr;
     }
+    {
+        json_t *n = json_object_get(root, "notify");
+        if (n) {
+            if (!json_is_object(n)) {
+                snprintf(err, errlen, "config: notify must be a mapping");
+                goto derr;
+            }
+            if (get_str(n, "script", out->notify.generic, HADC_PATH_MAX, false, "notify")) goto derr;
+            if (get_str(n, "master", out->notify.master, HADC_PATH_MAX, false, "notify")) goto derr;
+            if (get_str(n, "backup", out->notify.backup, HADC_PATH_MAX, false, "notify")) goto derr;
+            if (get_str(n, "fault", out->notify.fault, HADC_PATH_MAX, false, "notify")) goto derr;
+            if (get_str(n, "stop", out->notify.stop, HADC_PATH_MAX, false, "notify")) goto derr;
+        }
+    }
+    {
+        json_t *s = json_object_get(root, "sync");
+        if (s) {
+            long long sync_v;
+            if (!json_is_object(s)) {
+                snprintf(err, errlen, "config: sync must be a mapping");
+                goto derr;
+            }
+            if (get_bool(s, "enabled", &out->filesync.enabled, false)) goto derr;
+            if (get_int(s, "port", &sync_v, 0, false, "sync")) goto derr;
+            if (sync_v < 0 || sync_v > 65535) {
+                snprintf(err, errlen, "config: sync.port out of range 0..65535");
+                goto derr;
+            }
+            out->filesync.port = (uint16_t)sync_v;
+            if (get_int(s, "interval_s", &sync_v, 30, false, "sync")) goto derr;
+            if (sync_v < 1 || sync_v > 86400) {
+                snprintf(err, errlen, "config: sync.interval_s out of range 1..86400");
+                goto derr;
+            }
+            out->filesync.interval_s = (uint32_t)sync_v;
+            json_t *paths = json_object_get(s, "paths");
+            if (paths) {
+                if (!json_is_array(paths)) {
+                    snprintf(err, errlen, "config: sync.paths must be an array");
+                    goto derr;
+                }
+                size_t idx;
+                json_t *p;
+                json_array_foreach(paths, idx, p) {
+                    if (out->filesync.n_paths >= HADC_SYNC_PATH_MAX || !json_is_string(p)) {
+                        snprintf(err, errlen, "config: sync.paths invalid or too many (max %d)",
+                                 HADC_SYNC_PATH_MAX);
+                        goto derr;
+                    }
+                    const char *val = json_string_value(p);
+                    if (!val || val[0] != '/' || strlen(val) >= HADC_PATH_MAX) {
+                        snprintf(err, errlen, "config: sync.paths entry must be an absolute path under %d chars",
+                                 HADC_PATH_MAX - 1);
+                        goto derr;
+                    }
+                    snprintf(out->filesync.paths[out->filesync.n_paths],
+                             HADC_PATH_MAX, "%s", val);
+                    out->filesync.n_paths++;
+                }
+            }
+        }
+        if (out->filesync.enabled && out->filesync.port == 0)
+            out->filesync.port = out->cluster.port < 65535
+                ? (uint16_t)(out->cluster.port + 1) : out->cluster.port;
+    }
     /* An unset startup wait inherits the takeover ack budget, so a deployment
      * that tunes handoff_hold_ms also tunes how long a restarted node listens
      * before it decides whether another master is already live. */

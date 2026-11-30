@@ -983,6 +983,40 @@ int main(void)
             ok("out-of-range startup_wait_ms refused");
     }
 
+    {
+        char extra[2048];
+        snprintf(extra, sizeof(extra), "%s%s", BASE_NOMAC,
+                 "notify:\n"
+
+                   "  script: /usr/lib/ha-dhcpc/notify.sh\n"
+                   "  master: /usr/lib/ha-dhcpc/notify-master.sh\n"
+                   "  backup: /usr/lib/ha-dhcpc/notify-backup.sh\n"
+                   "sync:\n"
+                   "  enabled: true\n"
+                   "  port: 4321\n"
+                   "  interval_s: 45\n"
+                   "  paths:\n"
+                   "    - /etc/kea/leases/\n"
+                 "    - /etc/kea/kea-dhcp4.conf\n");
+        write_file(base, extra);
+        write_file(local, "self: node-a\n");
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0) {
+            printf("config_test: notify/sync load: %s\n", err);
+            fail("notify/sync config load");
+        } else if (strcmp(conf.notify.generic, "/usr/lib/ha-dhcpc/notify.sh") != 0 ||
+                   strcmp(conf.notify.master, "/usr/lib/ha-dhcpc/notify-master.sh") != 0 ||
+                   strcmp(conf.notify.backup, "/usr/lib/ha-dhcpc/notify-backup.sh") != 0) {
+            fail("notify scripts parsed");
+        } else if (!conf.filesync.enabled || conf.filesync.port != 4321 ||
+                   conf.filesync.interval_s != 45 || conf.filesync.n_paths != 2 ||
+                   strcmp(conf.filesync.paths[0], "/etc/kea/leases/") != 0 ||
+                   strcmp(conf.filesync.paths[1], "/etc/kea/kea-dhcp4.conf") != 0) {
+            fail("sync paths/port/interval parsed");
+        } else {
+            ok("notify scripts and sync paths parsed");
+        }
+    }
+
     unlink(base);
     unlink(local);
     rmdir(dir);

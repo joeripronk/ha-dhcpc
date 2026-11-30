@@ -150,6 +150,17 @@ bool hadc_maint_running(void);
 
 void hadc_validate_demote_route_config(hadc_ctx_t *ctx, const char *why);
 
+/* keepalived-style control scripts and master->slave file sync (src/notify.c,
+ * src/filesync.c). Notifications are posted to the maintenance worker so a
+ * slow script never blocks the main loop. */
+void hadc_notify_role(hadc_ctx_t *ctx, hadc_role_t old_role, hadc_role_t new_role,
+                      const char *reason);
+void hadc_notify_sync(hadc_ctx_t *ctx, const char *path);
+void hadc_notify_stop(hadc_ctx_t *ctx);
+int  hadc_filesync_init(hadc_ctx_t *ctx);
+void hadc_filesync_shutdown(void);
+void hadc_filesync_on_role(hadc_ctx_t *ctx, hadc_role_t role);
+
 /* OSPF self-LSA persistence hooks (implemented in ospf.c, called by persist.c;
  * arr is a jansson json_t* array, void* to keep this header dependency-free). */
 void hadc_ospf_collect_self_lsas(void *arr);

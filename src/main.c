@@ -598,8 +598,11 @@ static void promotion_finalize(hadc_ctx_t *ctx, const char *reason)
     /* The PROMOTING->MASTER flip bypasses set_role, so cb_role_change never
      * runs for it. Notify conntrack here; the direct SLAVE->MASTER path is
      * already notified by the cb_role_change tail. */
-    if (before == HADC_ROLE_PROMOTING)
+    if (before == HADC_ROLE_PROMOTING) {
         hadc_conntrack_notify_role(ctx, HADC_ROLE_PROMOTING, HADC_ROLE_MASTER);
+        hadc_notify_role(ctx, HADC_ROLE_PROMOTING, HADC_ROLE_MASTER, reason);
+    }
+    hadc_filesync_on_role(ctx, ctx->role);
     hadc_info("promotion: setup complete, announced master (reason=%s)", reason);
     /* delay gwping to avoid probe traffic/mac flips during handoff */
     if (ctx->conf.apply.gateway_probe && ctx->conf.apply.gateway_probe_start_delay_ms > 0) {
@@ -754,6 +757,8 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
         hadc_executor_apply(ctx, &desired, "DEMOTE");
     }
     hadc_conntrack_notify_role(ctx, old_role, ctx->role);
+    hadc_notify_role(ctx, old_role, ctx->role, hadc_role_name(ctx->role));
+    hadc_filesync_on_role(ctx, ctx->role);
     ctx->acked_version = ctx->lease.version;
     hadc_persist_save(ctx);
 }
@@ -1407,6 +1412,7 @@ int main(int argc, char **argv)
     hadc_cluster_elect_check(ctx); /* single-node default role acts at once */
     if (hadc_conntrack_init(ctx) == 0)
         (void)hadc_conntrack_start(ctx);
+    (void)hadc_filesync_init(ctx);
 
     /* Startup desired-state pass from the restored cache: apply the interface
      * before the DHCP engine starts (idempotent, hooks fire only on delta). A
@@ -1554,6 +1560,8 @@ int main(int argc, char **argv)
         hadc_dhcpcore_step(ctx);
     }
     hadc_conntrack_shutdown(ctx);
+    hadc_filesync_shutdown();
+    hadc_notify_stop(ctx);
     hadc_dhcpcore_stop(ctx);
     hadc_maint_stop(); /* drain pending maintenance/fsync before final cleanup */
     hadc_gwping_stop(ctx);

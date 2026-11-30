@@ -31,7 +31,7 @@ build/%.o: src/%.c | build
 build:
 	mkdir -p build
 
-test: tests_sha256 tests_persist tests_config tests_lease tests_executor tests_dhcp tests_bpf_filter tests_conntrack tests_cluster
+test: tests_sha256 tests_persist tests_config tests_lease tests_executor tests_dhcp tests_bpf_filter tests_filesync tests_conntrack tests_cluster
 	./tests_sha256
 	./tests_persist
 	./tests_config
@@ -39,6 +39,7 @@ test: tests_sha256 tests_persist tests_config tests_lease tests_executor tests_d
 	./tests_executor
 	./tests_dhcp
 	./tests_bpf_filter
+	./tests_filesync
 	./tests_conntrack
 	./tests_cluster
 
@@ -66,11 +67,14 @@ tests_cluster: tests/cluster_test.c tests/stubs_cluster.c src/cluster.c src/leas
 tests_bpf_filter: tests/bpf_filter_test.c tests/stubs_dhcp.c $(wildcard src/dhcp/*.c) src/log.c src/sha256.c
 	$(CC) $(CFLAGS) -o $@ tests/bpf_filter_test.c tests/stubs_dhcp.c $(wildcard src/dhcp/*.c) src/log.c src/sha256.c $(LDLIBS)
 
+tests_filesync: tests/filesync_test.c src/filesync.c include/ha-dhcpc/config.h
+	$(CC) $(CFLAGS) -o $@ tests/filesync_test.c $(LDLIBS)
+
 tests_conntrack: tests/conntrack_test.c src/conntrack.c include/ha-dhcpc/conntrack.h
 	$(CC) $(CFLAGS) -o $@ tests/conntrack_test.c $(LDLIBS)
 
 clean:
-	rm -rf build tests_sha256 tests_persist tests_config tests_lease tests_executor tests_dhcp tests_bpf_filter tests_conntrack tests_cluster ha-dhcpc
+	rm -rf build tests_sha256 tests_persist tests_config tests_lease tests_executor tests_dhcp tests_bpf_filter tests_filesync tests_conntrack tests_cluster ha-dhcpc
 
 -include $(OBJS:.o=.d)
 
