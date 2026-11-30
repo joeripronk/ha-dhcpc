@@ -1,29 +1,40 @@
 /* Master -> slave file/directory replication over a dedicated TCP channel.
  *
- * Threading / IO model
- * --------------------
- * One dedicated thread (fs_thread) owns every descriptor used here: the
- * listening socket, the inotify fd and all accepted sockets. Nothing is
- * registered with the main loop and no task queue is involved. Every fd is
- * nonblocking and driven by a single poll(), so a slow or stalled peer can
- * never block the daemon: recv() drains until EAGAIN and accept4() drains
- * until EAGAIN. The listening socket MUST be created with O_NONBLOCK (see
- * hadc_filesync_init); otherwise accept_peers() loops in a blocking accept4()
- * instead of returning to poll() once the pending queue is empty.
+ * Connection model
+ * ----------------
+ * A slave dials the master once on startup, sends its HFS_VIEW (the sha/size/
+ * mode/uid/gid of every file it currently holds), then keeps the connection
+ * open and only reads. The master pushes every change over that same socket;
+ * no master->slave connect is ever needed. If the connection drops the slave
+ * retries with exponential backoff and re-sends its view, which also repairs
+ * any updates missed while it was offline (including deletions).
+ *
+ * Threading / IO
+ * --------------
+ * One dedicated thread (fs_thread) owns the listen socket, the inotify fd and
+ * every peer socket. All of them are nonblocking and driven by one readiness
+ * loop: reads drain until EAGAIN, writes are staged one frame at a time and
+ * flushed on POLLOUT. The listen socket MUST be O_NONBLOCK (see
+ * hadc_filesync_init) or accept_peers() would block in accept4() once the
+ * pending queue is empty.
+ *
+ * Buffered writes / dedupe
+ * ------------------------
+ * Outgoing changes are queued per connection, keyed by path. A newer update
+ * for a path replaces the pending one (and a delete cancels a pending file,
+ * and vice versa), so only the newest version is ever staged. If the queue
+ * would exceed HFS_PENDING_MAX_BYTES/ITEMS the slave is disconnected; on
+ * reconnect its view triggers a fresh diff, so nothing is lost permanently.
  *
  * Wire protocol (HFS1)
  * --------------------
- * A stream of length-prefixed frames: a 12-byte hfs_hdr_t (magic, type, flags,
- * reserved, len) followed by `len` payload bytes. One file is transferred as
- * BEGIN(meta JSON: path/sha/size/mode) -> CHUNK[] (4-byte big-endian offset +
- * bytes) -> END, and a session finishes with DONE. The receiver verifies the
- * SHA-256 and only writes paths rooted in `sync.paths`, rejecting any ".."
- * traversal before the prefix check.
- *
- * A master pushes on a dirty flag (config/role change) or every
- * `sync.interval_s`; unchanged files are skipped via a path+SHA cache. Slaves
- * accept connections only from configured peers. Paths are configured under
- * `sync:`; a trailing '/' requests a recursive directory transfer. */
+ * Length-prefixed frames: 12-byte hfs_hdr_t (magic, type, flags, reserved,
+ * len) plus `len` payload bytes. BEGIN(meta JSON) -> CHUNK[] (4-byte BE
+ * offset + bytes) -> END transfers one file, META(meta JSON) applies only
+ * mode/owner/timestamps when the content is unchanged, DELETE(path JSON) removes one,
+ * VIEW([meta,...]) reports a slave's state, DONE ends a batch. The receiver
+ * verifies sha256 and only touches paths rooted in `sync.paths`.
+ */
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -43,6 +54,7 @@
 #include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ha-dhcpc/config.h"
@@ -54,16 +66,27 @@
 #define HFS_CHUNK 2
 #define HFS_END   3
 #define HFS_DONE  4
+#define HFS_VIEW  5
+#define HFS_DELETE 6
+#define HFS_META  7
 #define HFS_MAX_FRAME 65536
 #define HFS_MAX_FILE (16u * 1024u * 1024u)
-/* Bounds keep the single-threaded event loop responsive and cap how much
- * memory an untrusted frame (HFS_MAX_FRAME) or file (HFS_MAX_FILE) may make
- * the receiver allocate. */
 #define HFS_MAX_FILES 256
 #define HFS_MAX_CONN 8
+/* Per-connection pending buffer: one max-size file plus headroom. Exceeding
+ * it disconnects that slave rather than growing memory without bound. */
+#define HFS_PENDING_MAX_BYTES (2u * HFS_MAX_FILE)
+#define HFS_PENDING_MAX_ITEMS HFS_MAX_FILES
+#define HFS_RECONNECT_MIN_MS 250
+#define HFS_RECONNECT_MAX_MS 30000
 
-/* Fixed 12-byte frame header. `magic` rejects stray bytes on a reused
- * connection; `len` is bounded by HFS_MAX_FRAME on receive. */
+/* Notify bits that mean "a synced file changed". IN_MOVED_FROM is a delete
+ * for our purposes (file moved out of a watched dir); IN_ATTRIB carries
+ * chmod/chown, which we now replicate. IN_MODIFY is deliberately excluded:
+ * it fires mid-write and CLOSE_WRITE is the authoritative end-of-write. */
+#define HFS_IN_MASK (IN_CLOSE_WRITE | IN_MOVED_TO | IN_ATTRIB | \
+                     IN_DELETE | IN_MOVED_FROM)
+
 typedef struct {
     uint32_t magic;
     uint8_t type;
@@ -72,50 +95,106 @@ typedef struct {
     uint32_t len;
 } hfs_hdr_t;
 
-/* In-progress receive for one file. `temp` is written first and renamed to
- * `target` only after the digest verifies, so a partial transfer never
- * replaces a live config file. */
+/* Metadata tuple shared by the local snapshot, peer views and transfers. */
+typedef struct {
+    char path[HADC_PATH_MAX];
+    char sha[HADC_CONF_SHA_HEX];
+    uint32_t size;
+    uint32_t mode; /* st_mode & 07777: permission + setuid/setgid/sticky */
+    uint32_t uid;
+    uint32_t gid;
+    int64_t mtime_ns; /* nanoseconds since epoch */
+    int64_t atime_ns;
+} hfs_meta_t;
+
+typedef enum { HFS_UP_FILE, HFS_UP_DELETE, HFS_UP_VIEW, HFS_UP_META } hfs_up_kind_t;
+
+/* One pending outgoing change. `data` is the file bytes (FILE), the view JSON
+ * (VIEW) or NULL (DELETE). Freed when its last frame has been staged. */
+typedef struct hfs_update {
+    hfs_up_kind_t kind;
+    hfs_meta_t meta;
+    uint8_t *data;
+    size_t len;
+    struct hfs_update *next;
+} hfs_update_t;
+
 typedef struct {
     char temp[HADC_PATH_MAX];
     char target[HADC_PATH_MAX];
     char sha[HADC_CONF_SHA_HEX];
     size_t size;
     uint8_t *data;
-    mode_t mode;
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    int64_t mtime_ns;
+    int64_t atime_ns;
     bool active;
 } recv_file_t;
 
-/* Per-connection read state. A frame is read in two stages (header, then
- * payload); `payload` is owned here until it is handed to conn_frame(), which
- * borrows it for the duration of the call. */
 typedef struct {
     int fd;
+    bool outbound;   /* we dialed the master (slave side) */
+    bool connecting; /* waiting for POLLOUT + SO_ERROR */
+    struct in_addr peer_addr;
+
+    /* inbound frame state */
     hfs_hdr_t hdr;
     uint8_t *payload;
     size_t got;
     bool have_hdr;
     recv_file_t file;
+
+    /* peer view (master side, filled by HFS_VIEW) */
+    hfs_meta_t view[HFS_MAX_FILES];
+    size_t n_view;
+
+    /* outbound buffered-write state */
+    hfs_update_t *pending;
+    size_t pending_items;
+    size_t pending_bytes;
+    uint8_t out[HFS_MAX_FRAME + sizeof(hfs_hdr_t)];
+    size_t out_len;
+    size_t out_off;
+    bool out_active;
+    hfs_update_t *cur;
+    size_t cur_off;
+    bool cur_began;
+    bool need_done;
 } fs_conn_t;
 
-/* All state is confined to the filesync thread except `dirty` (set by the
- * role hook from the main thread) and `stop` (set by shutdown). */
 typedef struct {
     hadc_ctx_t *ctx;
     int listen_fd;
     int inotify_fd;
     bool started;
-    bool dirty; /* written by the main thread's role hook, read by our thread */
-    uint64_t last_push_ms;
-    pthread_t thread;
     volatile sig_atomic_t stop;
+    pthread_t thread;
     fs_conn_t conns[HFS_MAX_CONN];
+
+    /* master's last known state of the local synced files */
+    hfs_meta_t local[HFS_MAX_FILES];
+    size_t n_local;
 } filesync_t;
 
 static filesync_t g_fs;
 
+/* Slave reconnect schedule, shared across conn slots. */
+static uint64_t g_retry_at_ms;
+static unsigned g_retry_backoff_ms = HFS_RECONNECT_MIN_MS;
+
+static void conn_close(fs_conn_t *c);
+static void fs_diff_into_conn(fs_conn_t *c);
+
 static uint64_t now_ms(void)
 {
     return (uint64_t)hadc_now_ms();
+}
+
+static bool is_master(const hadc_ctx_t *ctx)
+{
+    return ctx && (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
 }
 
 static struct in_addr self_sync(const hadc_ctx_t *ctx)
@@ -127,7 +206,27 @@ static struct in_addr self_sync(const hadc_ctx_t *ctx)
     return zero;
 }
 
-/* Create every parent directory of `path` (whose final component is a file). */
+static const hadc_member_t *member_by_id(const hadc_ctx_t *ctx, const char *id)
+{
+    if (!id || !*id)
+        return NULL;
+    for (size_t i = 0; i < ctx->conf.n_members; i++)
+        if (!strcmp(ctx->conf.members[i].id, id))
+            return &ctx->conf.members[i];
+    return NULL;
+}
+
+static bool is_configured_peer(const hadc_ctx_t *ctx, struct in_addr addr)
+{
+    if (!ctx)
+        return false;
+    for (size_t i = 0; i < ctx->conf.n_members; i++)
+        if (strcmp(ctx->conf.members[i].id, ctx->conf.self) &&
+            ctx->conf.members[i].sync_address.s_addr == addr.s_addr)
+            return true;
+    return false;
+}
+
 static int mkdir_p(const char *path)
 {
     char tmp[HADC_PATH_MAX];
@@ -145,15 +244,7 @@ static int mkdir_p(const char *path)
     return 0;
 }
 
-static bool is_master(const hadc_ctx_t *ctx)
-{
-    return ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING;
-}
-
-/* Only paths named in the config may be written by a peer. Exact matches and
- * descendants of a configured directory (including one with a trailing '/')
- * are accepted; any ".." component is rejected before the prefix check so a
- * peer cannot escape the configured roots. */
+/* Only paths rooted in the config may be written or removed by a peer. */
 static bool path_allowed(const hadc_ctx_t *ctx, const char *path)
 {
     if (!ctx || !path || path[0] != '/' || strlen(path) >= HADC_PATH_MAX)
@@ -174,255 +265,458 @@ static bool path_allowed(const hadc_ctx_t *ctx, const char *path)
     return false;
 }
 
-/* ---------- sender (master) ---------- */
-
-/* Last SHA sent per path, used to skip re-sending unchanged files. This is a
- * direct-mapped cache: a free slot is preferred, otherwise a slot keyed by
- * time is recycled so a long-lived master eventually evicts stale entries. */
-typedef struct { char sha[65]; bool valid; } sent_sha_t;
-#define HFS_SHA_CACHE_MAX 512
-static sent_sha_t g_sent_sha[HFS_SHA_CACHE_MAX];
-static char g_sha_paths[HFS_SHA_CACHE_MAX][HADC_PATH_MAX];
-
-static bool sha_cached(const char *path, const char *sha)
+/* Content-only comparison: a difference here requires a full file transfer.
+ * Metadata-only differences can go out as a single small META frame. */
+static bool content_equal(const hfs_meta_t *a, const hfs_meta_t *b)
 {
-    for (size_t i = 0; i < HFS_SHA_CACHE_MAX; i++)
-        if (g_sent_sha[i].valid && !strcmp(g_sha_paths[i], path))
-            return !strcmp(g_sent_sha[i].sha, sha);
-    return false;
+    return a->size == b->size && !strcmp(a->sha, b->sha);
 }
 
-static void sha_remember(const char *path, const char *sha)
+static bool meta_equal(const hfs_meta_t *a, const hfs_meta_t *b)
 {
-    size_t slot = HFS_SHA_CACHE_MAX;
-    for (size_t i = 0; i < HFS_SHA_CACHE_MAX; i++)
-        if (!g_sent_sha[i].valid || !strcmp(g_sha_paths[i], path)) {
-            slot = i;
-            break;
-        }
-    if (slot == HFS_SHA_CACHE_MAX)
-        slot = (size_t)(now_ms() % HFS_SHA_CACHE_MAX);
-    snprintf(g_sha_paths[slot], HADC_PATH_MAX, "%s", path);
-    snprintf(g_sent_sha[slot].sha, sizeof(g_sent_sha[slot].sha), "%s", sha);
-    g_sent_sha[slot].valid = true;
+    return content_equal(a, b) && a->mode == b->mode && a->uid == b->uid &&
+           a->gid == b->gid && a->mtime_ns == b->mtime_ns &&
+           a->atime_ns == b->atime_ns;
 }
 
-static int send_all(int fd, const void *buf, size_t len)
+static size_t meta_index(const hfs_meta_t *list, size_t n, const char *path)
 {
-    const char *p = buf;
-    while (len) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+    for (size_t i = 0; i < n; i++)
+        if (!strcmp(list[i].path, path))
+            return i;
+    return n;
+}
+
+/* Read a file without perturbing its atime when the OS lets us (root/file
+ * owner). Otherwise a periodic hash would keep moving atime forward and
+ * trigger a metadata-only push of every file on the next change. */
+static int open_for_hash(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOATIME);
+    if (fd < 0 && errno == EPERM)
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    return fd;
+}
+
+static bool read_all(int fd, uint8_t *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, buf + off, len - off);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            return -1;
+            return false;
         }
         if (n == 0)
-            return -1;
-        p += n;
-        len -= (size_t)n;
+            return false;
+        off += (size_t)n;
     }
-    return 0;
+    return true;
 }
 
-static int send_frame(int fd, uint8_t type, const void *payload, uint32_t len)
+/* Hash one regular file and fill its metadata tuple. fstat both before and
+ * after the read: if a write (or a chmod/chown/touch) lands while we hash,
+ * retry so the digest and the attributes describe the same file version. */
+static bool stat_meta(const char *path, hfs_meta_t *m)
 {
-    hfs_hdr_t h = { .magic = HFS_MAGIC, .type = type, .len = len };
-    if (send_all(fd, &h, sizeof(h)) < 0)
-        return -1;
-    if (len && send_all(fd, payload, len) < 0)
-        return -1;
-    return 0;
-}
-
-static int send_one_file(int fd, const char *path, const char *sha,
-                         const uint8_t *data, size_t size, mode_t mode)
-{
-    json_t *o = json_pack("{s:s,s:s,s:i,s:i}", "path", path, "sha", sha,
-                          "size", (int)size, "mode", (int)(mode & 0777));
-    if (!o)
-        return -1;
-    char *meta = json_dumps(o, JSON_COMPACT);
-    json_decref(o);
-    if (!meta)
-        return -1;
-    int rc = send_frame(fd, HFS_BEGIN, meta, (uint32_t)strlen(meta));
-    free(meta);
-    if (rc < 0)
-        return -1;
-    for (size_t off = 0; off < size; ) {
-        size_t chunk = size - off;
-        if (chunk > HFS_MAX_FRAME - 4)
-            chunk = HFS_MAX_FRAME - 4;
-        uint8_t buf[HFS_MAX_FRAME];
-        uint32_t o32 = htonl((uint32_t)off);
-        memcpy(buf, &o32, 4);
-        memcpy(buf + 4, data + off, chunk);
-        if (send_frame(fd, HFS_CHUNK, buf, (uint32_t)(4 + chunk)) < 0)
-            return -1;
-        off += chunk;
-    }
-    return send_frame(fd, HFS_END, NULL, 0);
-}
-
-/* Send `base` (a file or directory) to the peer. `sent` counts files already
- * pushed in this session and is capped at `limit`; when `recursive` is true,
- * subdirectories are walked too. Returns -1 only on a socket write failure so
- * the caller can abort the whole session; missing/unreadable files are simply
- * skipped. */
-static int send_tree(int fd, const char *base, size_t *sent, size_t limit, bool recursive)
-{
-    struct stat st;
-    if (stat(base, &st) < 0)
-        return 0;
-    if (S_ISREG(st.st_mode)) {
-        if (*sent >= limit)
-            return 0;
-        FILE *f = fopen(base, "rb");
-        if (!f)
-            return 0;
-        fseek(f, 0, SEEK_END);
-        long flen = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (flen < 0 || (size_t)flen > HFS_MAX_FILE) {
-            fclose(f);
-            return 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int fd = open_for_hash(path);
+        if (fd < 0)
+            return false;
+        struct stat before, after;
+        if (fstat(fd, &before) < 0 || !S_ISREG(before.st_mode) ||
+            (uint64_t)before.st_size > HFS_MAX_FILE) {
+            close(fd);
+            return false;
         }
-        size_t len = (size_t)flen;
-        uint8_t *data = malloc(len ? len : 1);
+        uint8_t *data = malloc(before.st_size ? (size_t)before.st_size : 1);
         if (!data) {
-            fclose(f);
-            return 0;
+            close(fd);
+            return false;
         }
-        if (len && fread(data, 1, len, f) != len) {
+        bool ok = read_all(fd, data, (size_t)before.st_size);
+        if (!ok || fstat(fd, &after) < 0) {
             free(data);
-            fclose(f);
-            return 0;
+            close(fd);
+            return false;
         }
-        fclose(f);
-        char sha[HADC_CONF_SHA_HEX];
-        if (hadc_config_sha256_bytes(data, len, sha) != 0) {
+        close(fd);
+        bool stable = after.st_size == before.st_size &&
+            after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
+            after.st_mtim.tv_nsec == before.st_mtim.tv_nsec &&
+            after.st_mode == before.st_mode &&
+            after.st_uid == before.st_uid &&
+            after.st_gid == before.st_gid;
+        if (!stable && attempt < 2) {
             free(data);
-            return 0;
+            continue;
         }
-        if (!sha_cached(base, sha)) {
-            if (send_one_file(fd, base, sha, data, len, st.st_mode) < 0) {
-                free(data);
-                return -1;
-            }
-            sha_remember(base, sha);
+        if (hadc_config_sha256_bytes(data, (size_t)after.st_size, m->sha) != 0) {
+            free(data);
+            return false;
         }
         free(data);
-        (*sent)++;
+        snprintf(m->path, sizeof(m->path), "%s", path);
+        m->size = (uint32_t)after.st_size;
+        m->mode = (uint32_t)(after.st_mode & 07777);
+        m->uid = (uint32_t)after.st_uid;
+        m->gid = (uint32_t)after.st_gid;
+        m->mtime_ns = (int64_t)after.st_mtim.tv_sec * 1000000000LL + after.st_mtim.tv_nsec;
+        m->atime_ns = (int64_t)after.st_atim.tv_sec * 1000000000LL + after.st_atim.tv_nsec;
+        return true;
+    }
+    return false;
+}
+
+static size_t collect_path(const char *base, bool recursive,
+                           hfs_meta_t *out, size_t cap, size_t *n)
+{
+    struct stat st;
+    if (lstat(base, &st) < 0)
+        return 0;
+    if (S_ISREG(st.st_mode)) {
+        hfs_meta_t m;
+        if (*n < cap && stat_meta(base, &m))
+            out[(*n)++] = m;
         return 0;
     }
     if (!S_ISDIR(st.st_mode))
         return 0;
-
-    char dir[HADC_PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s", base);
-    DIR *d = opendir(dir);
+    DIR *d = opendir(base);
     if (!d)
         return 0;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && *sent < limit) {
+    while ((de = readdir(d)) != NULL && *n < cap) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
         char child[HADC_PATH_MAX];
-        int n = snprintf(child, sizeof(child), "%s%s%s", dir,
-                         dir[strlen(dir) - 1] == '/' ? "" : "/", de->d_name);
-        if (n < 0 || (size_t)n >= sizeof(child))
+        int w = snprintf(child, sizeof(child), "%s%s%s", base,
+                         base[strlen(base) - 1] == '/' ? "" : "/", de->d_name);
+        if (w < 0 || (size_t)w >= sizeof(child))
             continue;
         struct stat cs;
         if (lstat(child, &cs) < 0)
             continue;
-        int rc = 0;
-        if (S_ISDIR(cs.st_mode) && recursive)
-            rc = send_tree(fd, child, sent, limit, true);
-        else if (S_ISREG(cs.st_mode))
-            rc = send_tree(fd, child, sent, limit, recursive);
-        if (rc < 0) {
-            closedir(d);
-            return -1; /* propagate a write failure out of the recursion */
+        if (S_ISDIR(cs.st_mode)) {
+            if (recursive)
+                collect_path(child, true, out, cap, n);
+        } else if (S_ISREG(cs.st_mode)) {
+            collect_path(child, recursive, out, cap, n);
         }
     }
     closedir(d);
     return 0;
 }
 
-static void push_to_peer(const char *addr)
+/* Snapshot every configured path into a metadata array (sha + permissions +
+ * timestamps). */
+static size_t collect_files(hfs_meta_t *out, size_t cap)
 {
     hadc_ctx_t *ctx = g_fs.ctx;
-    if (!ctx || !is_master(ctx))
-        return;
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return;
-    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(ctx->conf.filesync.port) };
-    if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) {
-        close(fd);
-        return;
+    size_t n = 0;
+    if (!ctx)
+        return 0;
+    for (size_t i = 0; i < ctx->conf.filesync.n_paths && n < cap; i++) {
+        const char *p = ctx->conf.filesync.paths[i];
+        collect_path(p, p[strlen(p) - 1] == '/', out, cap, &n);
     }
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0)
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-    if (rc < 0 && errno != EINPROGRESS) {
-        hadc_dbg("filesync: connect %s:%u failed: %s", addr, ctx->conf.filesync.port, strerror(errno));
-        close(fd);
+    return n;
+}
+
+static json_t *meta_to_json(const hfs_meta_t *m)
+{
+    return json_pack("{s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I}", "path", m->path,
+                     "sha", m->sha, "size", (json_int_t)m->size,
+                     "mode", (json_int_t)m->mode, "uid", (json_int_t)m->uid,
+                     "gid", (json_int_t)m->gid, "mtime", (json_int_t)m->mtime_ns,
+                     "atime", (json_int_t)m->atime_ns);
+}
+
+static bool json_to_meta(json_t *o, hfs_meta_t *m)
+{
+    if (!json_is_object(o))
+        return false;
+    const char *path = json_string_value(json_object_get(o, "path"));
+    const char *sha = json_string_value(json_object_get(o, "sha"));
+    json_int_t size = json_integer_value(json_object_get(o, "size"));
+    json_int_t mode = json_integer_value(json_object_get(o, "mode"));
+    json_int_t uid = json_integer_value(json_object_get(o, "uid"));
+    json_int_t gid = json_integer_value(json_object_get(o, "gid"));
+    json_int_t mtime = json_integer_value(json_object_get(o, "mtime"));
+    json_int_t atime = json_integer_value(json_object_get(o, "atime"));
+    if (!path || path[0] != '/' || strlen(path) >= HADC_PATH_MAX || !sha ||
+        strlen(sha) >= sizeof(m->sha) || size < 0 || size > (json_int_t)HFS_MAX_FILE ||
+        mode < 0 || mode > 07777 || uid < 0 || uid > UINT32_MAX ||
+        gid < 0 || gid > UINT32_MAX || mtime < 0 || atime < 0)
+        return false;
+    snprintf(m->path, sizeof(m->path), "%s", path);
+    snprintf(m->sha, sizeof(m->sha), "%s", sha);
+    m->size = (uint32_t)size;
+    m->mode = (uint32_t)mode;
+    m->uid = (uint32_t)uid;
+    m->gid = (uint32_t)gid;
+    m->mtime_ns = (int64_t)mtime;
+    m->atime_ns = (int64_t)atime;
+    return true;
+}
+
+/* ---------- buffered, nonblocking writes with per-path dedupe ---------- */
+
+static void fs_stage_frame(fs_conn_t *c, uint8_t type, const void *payload, uint32_t len)
+{
+    size_t total = sizeof(hfs_hdr_t) + len;
+    if (total > sizeof(c->out))
         return;
-    }
-    if (rc < 0) {
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-        int pr = poll(&pfd, 1, 5000);
-        int perr = 0;
-        socklen_t plen = sizeof(perr);
-        if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &perr, &plen) < 0 || perr != 0) {
-            hadc_dbg("filesync: connect %s:%u failed/timed out", addr, ctx->conf.filesync.port);
-            close(fd);
-            return;
+    hfs_hdr_t h = { .magic = HFS_MAGIC, .type = type, .len = len };
+    memcpy(c->out, &h, sizeof(h));
+    if (len)
+        memcpy(c->out + sizeof(h), payload, len);
+    c->out_len = total;
+    c->out_off = 0;
+    c->out_active = true;
+}
+
+/* Queue an update. A previous pending update for the same path is dropped,
+ * so a rapid sequence of changes collapses to the newest state. Returns false
+ * when the buffer cap would be exceeded; the caller then disconnects. */
+static bool conn_enqueue(fs_conn_t *c, hfs_up_kind_t kind, const hfs_meta_t *m,
+                         const uint8_t *data, size_t len)
+{
+    for (hfs_update_t **pp = &c->pending; *pp; pp = &(*pp)->next) {
+        if (!strcmp((*pp)->meta.path, m->path)) {
+            hfs_update_t *old = *pp;
+            if (old->kind == HFS_UP_FILE && kind == HFS_UP_META) {
+                /* Keep the pending full transfer but refresh its metadata:
+                 * the BEGIN frame must describe the newest state, and the
+                 * content bytes are about to be replaced anyway. */
+                old->meta = *m;
+                return true;
+            }
+            *pp = old->next;
+            c->pending_items--;
+            c->pending_bytes -= old->len;
+            free(old->data);
+            free(old);
+            break;
         }
     }
-    if (fl >= 0)
-        fcntl(fd, F_SETFL, fl);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    size_t sent = 0;
-    for (size_t i = 0; i < ctx->conf.filesync.n_paths && sent < HFS_MAX_FILES; i++) {
-        const char *p = ctx->conf.filesync.paths[i];
-        send_tree(fd, p, &sent, HFS_MAX_FILES, p[strlen(p) - 1] == '/');
+    if (c->pending_items >= HFS_PENDING_MAX_ITEMS ||
+        len > HFS_PENDING_MAX_BYTES - c->pending_bytes)
+        return false;
+    hfs_update_t *u = calloc(1, sizeof(*u));
+    if (!u)
+        return false;
+    u->kind = kind;
+    u->meta = *m;
+    if (len) {
+        u->data = malloc(len);
+        if (!u->data) {
+            free(u);
+            return false;
+        }
+        memcpy(u->data, data, len);
     }
-    send_frame(fd, HFS_DONE, NULL, 0);
-    close(fd);
-    hadc_dbg("filesync: pushed %zu file(s) to %s", sent, addr);
+    u->len = len;
+    u->next = c->pending;
+    c->pending = u;
+    c->pending_items++;
+    c->pending_bytes += len;
+    return true;
 }
 
-static void push_snapshot(void)
+/* Stage the next frame for a connection. One file's BEGIN/CHUNK...END (or a
+ * single DELETE/VIEW frame) is kept in `out` at a time, bounding memory. */
+static bool fs_stage(fs_conn_t *c)
 {
-    hadc_ctx_t *ctx = g_fs.ctx;
-    if (!ctx || !is_master(ctx) || !ctx->conf.filesync.enabled)
-        return;
-    for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        const hadc_member_t *m = &ctx->conf.members[i];
-        if (!strcmp(m->id, ctx->conf.self))
-            continue;
-        char addr[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &m->sync_address, addr, sizeof(addr)))
-            push_to_peer(addr);
+    if (c->out_active)
+        return true;
+
+    if (!c->cur) {
+        if (!c->pending) {
+            if (c->need_done) {
+                fs_stage_frame(c, HFS_DONE, NULL, 0);
+                c->need_done = false;
+                return true;
+            }
+            return false;
+        }
+        c->cur = c->pending;
+        c->pending = c->cur->next;
+        c->pending_items--;
+        c->pending_bytes -= c->cur->len;
+        c->cur_off = 0;
+        c->cur_began = false;
     }
-    __atomic_store_n(&g_fs.dirty, false, __ATOMIC_RELEASE);
-    g_fs.last_push_ms = now_ms();
+
+    hfs_update_t *u = c->cur;
+    char *meta = NULL;
+    uint8_t buf[HFS_MAX_FRAME];
+    if (u->kind == HFS_UP_VIEW) {
+        fs_stage_frame(c, HFS_VIEW, u->data, (uint32_t)u->len);
+        c->cur = NULL;
+        free(u->data);
+        free(u);
+        return true;
+    }
+    if (u->kind == HFS_UP_META) {
+        json_t *o = meta_to_json(&u->meta);
+        meta = o ? json_dumps(o, JSON_COMPACT) : NULL;
+        if (o)
+            json_decref(o);
+        bool staged = meta != NULL;
+        if (staged) {
+            fs_stage_frame(c, HFS_META, meta, (uint32_t)strlen(meta));
+            free(meta);
+            c->need_done = true;
+        }
+        c->cur = NULL;
+        free(u);
+        return staged;
+    }
+    if (u->kind == HFS_UP_DELETE) {
+        json_t *o = json_pack("{s:s}", "path", u->meta.path);
+        meta = o ? json_dumps(o, JSON_COMPACT) : NULL;
+        if (o)
+            json_decref(o);
+        if (!meta) {
+            c->cur = NULL;
+            free(u);
+            return false;
+        }
+        fs_stage_frame(c, HFS_DELETE, meta, (uint32_t)strlen(meta));
+        free(meta);
+        c->cur = NULL;
+        free(u);
+        c->need_done = true;
+        return true;
+    }
+    if (!c->cur_began) {
+        json_t *o = meta_to_json(&u->meta);
+        meta = o ? json_dumps(o, JSON_COMPACT) : NULL;
+        if (o)
+            json_decref(o);
+        if (!meta) {
+            c->cur = NULL;
+            free(u->data);
+            free(u);
+            return false;
+        }
+        fs_stage_frame(c, HFS_BEGIN, meta, (uint32_t)strlen(meta));
+        free(meta);
+        c->cur_began = true;
+    } else if (c->cur_off < u->meta.size) {
+        size_t chunk = u->meta.size - c->cur_off;
+        if (chunk > HFS_MAX_FRAME - 4)
+            chunk = HFS_MAX_FRAME - 4;
+        uint32_t o32 = htonl((uint32_t)c->cur_off);
+        memcpy(buf, &o32, 4);
+        memcpy(buf + 4, u->data + c->cur_off, chunk);
+        fs_stage_frame(c, HFS_CHUNK, buf, (uint32_t)(4 + chunk));
+        c->cur_off += chunk;
+    } else {
+        fs_stage_frame(c, HFS_END, NULL, 0);
+        c->cur = NULL;
+        free(u->data);
+        free(u);
+    }
+    c->need_done = true;
+    return true;
 }
 
-/* ---------- receiver (slave), driven by nonblocking reads on our thread ---------- */
+static void conn_write(fs_conn_t *c)
+{
+    while (!g_fs.stop) {
+        if (!fs_stage(c))
+            return;
+        ssize_t n = send(c->fd, c->out + c->out_off, c->out_len - c->out_off,
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return;
+            conn_close(c);
+            return;
+        }
+        if (n == 0) {
+            conn_close(c);
+            return;
+        }
+        c->out_off += (size_t)n;
+        if (c->out_off < c->out_len)
+            return; /* partial frame: wait for the next POLLOUT */
+        c->out_active = false;
+    }
+}
 
-/* Commit a fully received file: verify its digest, write to a temporary file
- * in the target directory, fsync, then rename over the target so readers never
- * observe a partially written config. The notify hook is fired only after a
- * successful rename. */
-static void apply_received_file(hadc_ctx_t *ctx, recv_file_t *f)
+/* ---------- receiver ---------- */
+
+static void conn_reset_frame(fs_conn_t *c)
+{
+    free(c->payload);
+    c->payload = NULL;
+    c->got = 0;
+    c->have_hdr = false;
+}
+
+static void conn_close(fs_conn_t *c)
+{
+    if (c->fd >= 0)
+        close(c->fd);
+    conn_reset_frame(c);
+    free(c->file.data);
+    for (hfs_update_t *u = c->pending; u; ) {
+        hfs_update_t *next = u->next;
+        free(u->data);
+        free(u);
+        u = next;
+    }
+    if (c->cur) {
+        free(c->cur->data);
+        free(c->cur);
+    }
+    bool outbound = c->outbound;
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    if (outbound) {
+        g_retry_at_ms = now_ms() + g_retry_backoff_ms;
+        g_retry_backoff_ms *= 2;
+        if (g_retry_backoff_ms > HFS_RECONNECT_MAX_MS)
+            g_retry_backoff_ms = HFS_RECONNECT_MAX_MS;
+    }
+}
+
+/* Apply owner, permissions and timestamps to an existing file. chown goes
+ * first because it clears setuid/setgid; times go last because write/rename
+ * set mtime. */
+static void apply_metadata(const char *target, uint32_t mode, uint32_t uid,
+                           uint32_t gid, int64_t mtime_ns, int64_t atime_ns)
+{
+    if (chown(target, (uid_t)uid, (gid_t)gid) != 0)
+        hadc_warn("filesync: chown %s failed: %s", target, strerror(errno));
+    chmod(target, mode & 07777);
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)(atime_ns / 1000000000LL);
+    ts[0].tv_nsec = (long)(atime_ns % 1000000000LL);
+    ts[1].tv_sec = (time_t)(mtime_ns / 1000000000LL);
+    ts[1].tv_nsec = (long)(mtime_ns % 1000000000LL);
+    if (utimensat(AT_FDCWD, target, ts, 0) != 0)
+        hadc_warn("filesync: utimensat %s failed: %s", target, strerror(errno));
+    /* Check the result after the write: a failed chown/chmod/touch must not go
+     * unnoticed, and the file's attributes now match what the master holds. */
+    struct stat st;
+    if (stat(target, &st) == 0) {
+        int64_t got_mtime = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        if ((st.st_mode & 07777) != (mode & 07777) || st.st_uid != (uid_t)uid ||
+            st.st_gid != (gid_t)gid || got_mtime != mtime_ns)
+            hadc_warn("filesync: attribute verify mismatch for %s", target);
+    }
+}
+
+/* Verify digest, write to a temp file, fsync, then rename over the target.
+ * Metadata is applied only after the rename succeeds. */
+static void apply_received_file(recv_file_t *f)
 {
     char sha[HADC_CONF_SHA_HEX];
     if (hadc_config_sha256_bytes(f->data, f->size, sha) != 0 || strcmp(sha, f->sha)) {
@@ -445,8 +739,6 @@ static void apply_received_file(hadc_ctx_t *ctx, recv_file_t *f)
         hadc_warn("filesync: open %s: %s", f->temp, strerror(errno));
         return;
     }
-    /* A single write() may be short for large files; loop until all bytes are
-     * out before fsync'ing. */
     bool failed = false;
     int saved_errno = 0;
     for (size_t off = 0; off < f->size; ) {
@@ -477,57 +769,43 @@ static void apply_received_file(hadc_ctx_t *ctx, recv_file_t *f)
         unlink(f->temp);
         return;
     }
-    chmod(f->target, f->mode & 0777);
-    hadc_info("filesync: applied %s (%zu bytes)", f->target, f->size);
-    hadc_notify_sync(ctx, f->target);
+    apply_metadata(f->target, f->mode, f->uid, f->gid,
+                   f->mtime_ns, f->atime_ns);
+    hadc_info("filesync: applied %s (%u bytes)", f->target, f->size);
+    hadc_notify_sync(g_fs.ctx, f->target);
 }
 
-static void conn_reset_frame(fs_conn_t *c)
+static bool conn_parse_meta(const uint8_t *payload, uint32_t len, hfs_meta_t *m)
 {
-    free(c->payload);
-    c->payload = NULL;
-    c->got = 0;
-    c->have_hdr = false;
+    json_error_t jerr;
+    json_t *o = payload ? json_loadb((const char *)payload, len, 0, &jerr) : NULL;
+    bool ok = o && json_to_meta(o, m);
+    if (o)
+        json_decref(o);
+    return ok;
 }
 
-static void conn_close(fs_conn_t *c)
-{
-    if (c->fd >= 0)
-        close(c->fd);
-    conn_reset_frame(c);
-    free(c->file.data);
-    memset(c, 0, sizeof(*c));
-    c->fd = -1;
-}
-
-/* Handle one decoded frame. `payload` is borrowed (owned by conn_read) and is
- * never stored past this call. Only BEGIN opens a receive file, CHUNK appends
- * to it and END commits it; DONE is handled by conn_read, which closes the
- * connection. */
+/* Handle one decoded frame. `payload` is borrowed from conn_read. */
 static void conn_frame(fs_conn_t *c, const hfs_hdr_t *h, const uint8_t *payload)
 {
     if (h->type == HFS_BEGIN) {
+        hfs_meta_t m;
         free(c->file.data);
         memset(&c->file, 0, sizeof(c->file));
-        json_error_t jerr;
-        json_t *o = payload ? json_loadb((const char *)payload, h->len, 0, &jerr) : NULL;
-        if (o) {
-            const char *path = json_string_value(json_object_get(o, "path"));
-            const char *sha = json_string_value(json_object_get(o, "sha"));
-            json_int_t size = json_integer_value(json_object_get(o, "size"));
-            json_int_t mode = json_integer_value(json_object_get(o, "mode"));
-            if (path && sha && size >= 0 && size <= (json_int_t)HFS_MAX_FILE &&
-                path_allowed(g_fs.ctx, path)) {
-                snprintf(c->file.target, sizeof(c->file.target), "%s", path);
-                snprintf(c->file.temp, sizeof(c->file.temp), "%s.hadc.tmp", path);
-                snprintf(c->file.sha, sizeof(c->file.sha), "%s", sha);
-                c->file.size = (size_t)size;
-                c->file.mode = (mode_t)mode;
-                c->file.data = malloc(c->file.size ? c->file.size : 1);
-                c->file.active = c->file.data != NULL;
-            }
-            json_decref(o);
-        }
+        if (!conn_parse_meta(payload, h->len, &m) ||
+            !path_allowed(g_fs.ctx, m.path))
+            return;
+        snprintf(c->file.target, sizeof(c->file.target), "%s", m.path);
+        snprintf(c->file.temp, sizeof(c->file.temp), "%s.hadc.tmp", m.path);
+        snprintf(c->file.sha, sizeof(c->file.sha), "%s", m.sha);
+        c->file.size = m.size;
+        c->file.mode = m.mode;
+        c->file.uid = m.uid;
+        c->file.gid = m.gid;
+        c->file.mtime_ns = m.mtime_ns;
+        c->file.atime_ns = m.atime_ns;
+        c->file.data = malloc(m.size ? m.size : 1);
+        c->file.active = c->file.data != NULL;
     } else if (h->type == HFS_CHUNK && c->file.active && h->len >= 4) {
         uint32_t off = 0;
         memcpy(&off, payload, 4);
@@ -536,15 +814,57 @@ static void conn_frame(fs_conn_t *c, const hfs_hdr_t *h, const uint8_t *payload)
         if ((size_t)off + n <= c->file.size)
             memcpy(c->file.data + off, payload + 4, n);
     } else if (h->type == HFS_END && c->file.active) {
-        apply_received_file(g_fs.ctx, &c->file);
+        apply_received_file(&c->file);
         free(c->file.data);
         memset(&c->file, 0, sizeof(c->file));
+    } else if (h->type == HFS_DELETE) {
+        /* A delete frame carries only the path, not the full meta tuple. */
+        json_error_t jerr;
+        json_t *o = payload ? json_loadb((const char *)payload, h->len, 0, &jerr) : NULL;
+        const char *path = o ? json_string_value(json_object_get(o, "path")) : NULL;
+        if (path && path_allowed(g_fs.ctx, path)) {
+            if (unlink(path) == 0 || errno == ENOENT) {
+                hadc_info("filesync: deleted %s", path);
+                hadc_notify_sync(g_fs.ctx, path);
+            } else {
+                hadc_warn("filesync: unlink %s failed: %s", path, strerror(errno));
+            }
+        }
+        if (o)
+            json_decref(o);
+    } else if (h->type == HFS_META) {
+        /* Content is already in sync: only mode/owner/times need updating. */
+        hfs_meta_t m;
+        if (!conn_parse_meta(payload, h->len, &m) ||
+            !path_allowed(g_fs.ctx, m.path))
+            return;
+        struct stat st;
+        if (stat(m.path, &st) < 0 || !S_ISREG(st.st_mode)) {
+            hadc_dbg("filesync: metadata for missing %s ignored", m.path);
+            return;
+        }
+        apply_metadata(m.path, m.mode, m.uid, m.gid, m.mtime_ns, m.atime_ns);
+        hadc_notify_sync(g_fs.ctx, m.path);
+    } else if (h->type == HFS_VIEW) {
+        json_error_t jerr;
+        json_t *arr = payload ? json_loadb((const char *)payload, h->len, 0, &jerr) : NULL;
+        if (arr && json_is_array(arr)) {
+            size_t idx;
+            json_t *item;
+            c->n_view = 0;
+            json_array_foreach(arr, idx, item) {
+                if (c->n_view < HFS_MAX_FILES &&
+                    json_to_meta(item, &c->view[c->n_view]))
+                    c->n_view++;
+            }
+            if (g_fs.ctx && is_master(g_fs.ctx))
+                fs_diff_into_conn(c);
+        }
+        if (arr)
+            json_decref(arr);
     }
 }
 
-/* Drain all readable frames from a nonblocking connection. Header and payload
- * are read separately so a frame split across TCP segments is reassembled;
- * EAGAIN returns control to poll(), EOF/error closes the connection. */
 static void conn_read(fs_conn_t *c)
 {
     while (!g_fs.stop) {
@@ -555,31 +875,26 @@ static void conn_read(fs_conn_t *c)
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-                conn_close(c);
-                return;
+                conn_close(c); return;
             }
             c->got += (size_t)n;
             if (c->got < sizeof(c->hdr))
                 continue;
             c->got = 0;
             if (c->hdr.magic != HFS_MAGIC || c->hdr.len > HFS_MAX_FRAME) {
-                conn_close(c);
-                return;
+                conn_close(c); return;
             }
             c->payload = c->hdr.len ? malloc(c->hdr.len) : NULL;
-            if (c->hdr.len && !c->payload) {
-                conn_close(c);
-                return;
+            if (c->hdr.len && !c->payload) { conn_close(c); return; }
+            if (c->hdr.type == HFS_DONE) {
+                conn_reset_frame(c); /* batch marker: keep the connection */
+                continue;
             }
             c->have_hdr = true;
         } else {
             if (c->hdr.len == 0) {
-                /* DONE has an empty payload; honour it here or the connection
-                 * would linger until the peer closes its end. */
-                bool done = c->hdr.type == HFS_DONE;
                 conn_frame(c, &c->hdr, NULL);
                 conn_reset_frame(c);
-                if (done) { conn_close(c); return; }
                 continue;
             }
             size_t want = c->hdr.len - c->got;
@@ -588,58 +903,242 @@ static void conn_read(fs_conn_t *c)
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-                conn_close(c);
-                return;
+                conn_close(c); return;
             }
             c->got += (size_t)n;
             if (c->got < c->hdr.len)
                 continue;
             uint8_t *payload = c->payload;
-            c->payload = NULL; /* conn_frame does not own it */
+            c->payload = NULL;
             conn_frame(c, &c->hdr, payload);
             free(payload);
             conn_reset_frame(c);
-            if (c->hdr.type == HFS_DONE) { conn_close(c); return; }
         }
     }
 }
 
-/* Drain the pending-accept queue. The listening fd is nonblocking, so the
- * final accept4() returns EAGAIN and control goes back to poll(). Slaves drop
- * connections from addresses not listed as peers; masters accept any source
- * because they only ever push. */
+/* ---------- change detection and diffing ---------- */
+
+static void fs_queue_to_all(const hfs_meta_t *m, hfs_up_kind_t kind,
+                            const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+        fs_conn_t *c = &g_fs.conns[i];
+        if (c->fd < 0 || c->outbound || c->connecting)
+            continue;
+        if (!conn_enqueue(c, kind, m, data, len)) {
+            hadc_warn("filesync: peer buffer overflow, disconnecting");
+            conn_close(c);
+        }
+    }
+}
+
+/* Queue one file's full contents to a single peer. Returns false if the peer
+ * was disconnected for overflow. */
+static bool fs_queue_file(fs_conn_t *c, const hfs_meta_t *m)
+{
+    uint8_t *data = malloc(m->size ? m->size : 1);
+    if (!data)
+        return true;
+    int fd = open_for_hash(m->path);
+    if (fd < 0 || !read_all(fd, data, m->size)) {
+        if (fd >= 0) close(fd);
+        free(data);
+        return true;
+    }
+    close(fd);
+    bool ok = conn_enqueue(c, HFS_UP_FILE, m, data, m->size);
+    free(data);
+    if (!ok) {
+        hadc_warn("filesync: peer buffer overflow, disconnecting");
+        conn_close(c);
+    }
+    return ok;
+}
+
+static void fs_queue_file_to_all(const hfs_meta_t *m)
+{
+    for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+        fs_conn_t *c = &g_fs.conns[i];
+        if (c->fd >= 0 && !c->outbound && !c->connecting)
+            fs_queue_file(c, m);
+    }
+}
+
+/* A metadata-only change goes out as one small frame when the peer is known
+ * to hold the same content; otherwise fall back to the full file. */
+static bool fs_queue_meta(fs_conn_t *c, const hfs_meta_t *m)
+{
+    size_t j = meta_index(c->view, c->n_view, m->path);
+    if (j >= c->n_view || !content_equal(&c->view[j], m))
+        return fs_queue_file(c, m);
+    if (!conn_enqueue(c, HFS_UP_META, m, NULL, 0)) {
+        hadc_warn("filesync: peer buffer overflow, disconnecting");
+        conn_close(c);
+        return false;
+    }
+    return true;
+}
+
+static void fs_queue_meta_to_all(const hfs_meta_t *m)
+{
+    for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+        fs_conn_t *c = &g_fs.conns[i];
+        if (c->fd >= 0 && !c->outbound && !c->connecting)
+            fs_queue_meta(c, m);
+    }
+}
+
+/* Compare the master's current files with a slave's reported view and queue
+ * only the differences — including deletes for files the slave still has. */
+static void fs_diff_into_conn(fs_conn_t *c)
+{
+    hfs_meta_t now[HFS_MAX_FILES];
+    size_t n = collect_files(now, HFS_MAX_FILES);
+    for (size_t i = 0; i < n; i++) {
+        size_t j = meta_index(c->view, c->n_view, now[i].path);
+        if (j == c->n_view || !content_equal(&now[i], &c->view[j])) {
+            if (!fs_queue_file(c, &now[i]))
+                return; /* overflow disconnected this peer */
+        } else if (!meta_equal(&now[i], &c->view[j])) {
+            if (!fs_queue_meta(c, &now[i]))
+                return;
+        }
+    }
+    for (size_t i = 0; i < c->n_view; i++) {
+        if (meta_index(now, n, c->view[i].path) == n &&
+            !conn_enqueue(c, HFS_UP_DELETE, &c->view[i], NULL, 0)) {
+            hadc_warn("filesync: peer buffer overflow, disconnecting");
+            conn_close(c);
+            return;
+        }
+    }
+}
+
+/* Master-side local change: diff against the previous snapshot and push the
+ * deltas to every connected slave. */
+static void fs_on_local_change(void)
+{
+    hfs_meta_t now[HFS_MAX_FILES];
+    size_t n = collect_files(now, HFS_MAX_FILES);
+    for (size_t i = 0; i < n; i++) {
+        size_t j = meta_index(g_fs.local, g_fs.n_local, now[i].path);
+        if (j == g_fs.n_local || !content_equal(&now[i], &g_fs.local[j])) {
+            fs_queue_file_to_all(&now[i]);
+        } else if (!meta_equal(&now[i], &g_fs.local[j])) {
+            fs_queue_meta_to_all(&now[i]);
+        }
+    }
+    for (size_t i = 0; i < g_fs.n_local; i++) {
+        if (meta_index(now, n, g_fs.local[i].path) == n)
+            fs_queue_to_all(&g_fs.local[i], HFS_UP_DELETE, NULL, 0);
+    }
+    memcpy(g_fs.local, now, n * sizeof(g_fs.local[0]));
+    g_fs.n_local = n;
+}
+
+/* ---------- slave dial / master accept ---------- */
+
+/* Start a nonblocking connect to the master. Returns false only when the
+ * attempt failed immediately (caller then schedules a retry with backoff). */
+static bool fs_dial_master(void)
+{
+    hadc_ctx_t *ctx = g_fs.ctx;
+    if (!ctx || !ctx->conf.filesync.enabled || is_master(ctx) ||
+        ctx->conf.n_members < 2)
+        return false;
+    const char *id = ctx->conf.designated_master[0] ? ctx->conf.designated_master
+                                                    : ctx->conf.seed_master;
+    const hadc_member_t *m = member_by_id(ctx, id);
+    if (!m || m->sync_address.s_addr == 0)
+        return false;
+    size_t slot = HFS_MAX_CONN;
+    for (size_t i = 0; i < HFS_MAX_CONN; i++)
+        if (g_fs.conns[i].fd < 0) {
+            slot = i;
+            break;
+        }
+    if (slot == HFS_MAX_CONN)
+        return false;
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    struct sockaddr_in sa = { .sin_family = AF_INET,
+                              .sin_port = htons(ctx->conf.filesync.port),
+                              .sin_addr = m->sync_address };
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return false;
+    }
+    fs_conn_t *c = &g_fs.conns[slot];
+    memset(c, 0, sizeof(*c));
+    c->fd = fd;
+    c->outbound = true;
+    c->connecting = rc < 0;
+    c->peer_addr = m->sync_address;
+    return true;
+}
+
+/* Called once the nonblocking connect completes successfully. */
+static void fs_send_view(fs_conn_t *c)
+{
+    hfs_meta_t files[HFS_MAX_FILES];
+    size_t n = collect_files(files, HFS_MAX_FILES);
+    json_t *arr = json_array();
+    if (!arr)
+        return;
+    for (size_t i = 0; i < n; i++) {
+        json_t *o = meta_to_json(&files[i]);
+        if (o)
+            json_array_append_new(arr, o);
+    }
+    char *text = json_dumps(arr, JSON_COMPACT);
+    json_decref(arr);
+    if (!text)
+        return;
+    hfs_meta_t key;
+    memset(&key, 0, sizeof(key));
+    strcpy(key.path, "/"); /* unique key for the one-shot VIEW frame */
+    if (!conn_enqueue(c, HFS_UP_VIEW, &key, (const uint8_t *)text, strlen(text))) {
+        hadc_warn("filesync: view buffer overflow, disconnecting");
+        free(text);
+        conn_close(c);
+        return;
+    }
+    free(text);
+}
+
 static void accept_peers(int lfd)
 {
     for (;;) {
         struct sockaddr_in from;
         socklen_t flen = sizeof(from);
-        int cfd = accept4(lfd, (struct sockaddr *)&from, &flen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        int cfd = accept4(lfd, (struct sockaddr *)&from, &flen,
+                          SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR)
+                continue;
             return; /* EAGAIN or error */
-        }
-        bool peer = false;
-        if (g_fs.ctx && !is_master(g_fs.ctx)) {
-            for (size_t i = 0; i < g_fs.ctx->conf.n_members; i++)
-                if (g_fs.ctx->conf.members[i].sync_address.s_addr == from.sin_addr.s_addr) {
-                    peer = true;
-                    break;
-                }
         }
         size_t slot = HFS_MAX_CONN;
         for (size_t i = 0; i < HFS_MAX_CONN; i++)
             if (g_fs.conns[i].fd < 0) { slot = i; break; }
-        if (!peer || slot == HFS_MAX_CONN) {
+        if (!is_configured_peer(g_fs.ctx, from.sin_addr) || slot == HFS_MAX_CONN) {
             close(cfd);
             continue;
         }
-        memset(&g_fs.conns[slot], 0, sizeof(g_fs.conns[slot]));
-        g_fs.conns[slot].fd = cfd;
+        fs_conn_t *c = &g_fs.conns[slot];
+        memset(c, 0, sizeof(*c));
+        c->fd = cfd;
+        c->peer_addr = from.sin_addr;
     }
 }
 
-/* Drain inotify events. Any content-changing event raises the dirty flag that
- * makes the master push a fresh snapshot on its next pass. */
+/* Drain inotify events. Any change triggers a full re-scan of the configured
+ * paths; the diff against the previous snapshot yields both new/changed files
+ * and deletions, so event names are not needed here. */
 static void read_inotify(int fd)
 {
     char buf[8192] __attribute__((aligned(8)));
@@ -647,59 +1146,99 @@ static void read_inotify(int fd)
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n <= 0)
             return;
+        bool changed = false;
         for (char *p = buf; p + sizeof(struct inotify_event) <= buf + n; ) {
             struct inotify_event *ev = (struct inotify_event *)p;
-            if (ev->mask & (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
-                            IN_DELETE | IN_MODIFY))
-                __atomic_store_n(&g_fs.dirty, true, __ATOMIC_RELEASE);
+            if (ev->mask & HFS_IN_MASK)
+                changed = true;
             p += sizeof(struct inotify_event) + ev->len;
         }
+        if (changed && g_fs.ctx && is_master(g_fs.ctx))
+            fs_on_local_change();
     }
 }
 
-/* The single event loop: poll the listen/inotify fds, drain any ready peer
- * connections, then service pending pushes. The poll timeout is shortened to
- * the next scheduled push (capped at 1 s) so an idle master with a long
- * `sync.interval_s` does not wake every second; a dirty flag wakes it at once. */
+/* ---------- event loop ---------- */
+
 static void *fs_thread(void *arg)
 {
     (void)arg;
     hadc_ctx_t *ctx = g_fs.ctx;
     while (!g_fs.stop) {
-        struct pollfd pfds[2] = {
-            { .fd = g_fs.listen_fd, .events = POLLIN },
-            { .fd = g_fs.inotify_fd, .events = POLLIN }
-        };
-        int nfds = g_fs.inotify_fd >= 0 ? 2 : 1;
-        int timeout = 1000;
-        if (ctx && ctx->conf.filesync.enabled && is_master(ctx)) {
-            uint64_t interval = (uint64_t)ctx->conf.filesync.interval_s * 1000u;
-            uint64_t elapsed = now_ms() - g_fs.last_push_ms;
-            if (__atomic_load_n(&g_fs.dirty, __ATOMIC_ACQUIRE))
-                timeout = 0; /* push on the next pass without waiting */
-            else if (elapsed < interval && interval - elapsed < 1000u)
-                timeout = (int)(interval - elapsed);
+        struct pollfd pfds[2 + HFS_MAX_CONN];
+        int conn_idx[2 + HFS_MAX_CONN];
+        size_t np = 0;
+        pfds[np].fd = g_fs.listen_fd;
+        pfds[np].events = POLLIN;
+        conn_idx[np++] = -1;
+        if (g_fs.inotify_fd >= 0) {
+            pfds[np].fd = g_fs.inotify_fd;
+            pfds[np].events = POLLIN;
+            conn_idx[np++] = -1;
         }
-        int n = poll(pfds, (nfds_t)nfds, timeout);
+        for (size_t i = 0; i < HFS_MAX_CONN; i++) {
+            fs_conn_t *c = &g_fs.conns[i];
+            if (c->fd < 0)
+                continue;
+            short ev = POLLIN;
+            if (c->connecting || c->out_active || c->pending || c->cur)
+                ev |= POLLOUT;
+            pfds[np].fd = c->fd;
+            pfds[np].events = ev;
+            conn_idx[np++] = (int)i;
+        }
+
+        if (ctx && !is_master(ctx) && ctx->conf.filesync.enabled &&
+            now_ms() >= g_retry_at_ms) {
+            bool have = false;
+            for (size_t i = 0; i < HFS_MAX_CONN; i++)
+                if (g_fs.conns[i].outbound && g_fs.conns[i].fd >= 0)
+                    have = true;
+            if (!have) {
+                if (fs_dial_master()) {
+                    g_retry_at_ms = now_ms() + HFS_RECONNECT_MIN_MS;
+                } else {
+                    g_retry_at_ms = now_ms() + g_retry_backoff_ms;
+                    g_retry_backoff_ms *= 2;
+                    if (g_retry_backoff_ms > HFS_RECONNECT_MAX_MS)
+                        g_retry_backoff_ms = HFS_RECONNECT_MAX_MS;
+                }
+            }
+        }
+
+        int n = poll(pfds, (nfds_t)np, 1000);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        if (n > 0) {
-            if (pfds[0].revents & POLLIN)
-                accept_peers(g_fs.listen_fd);
-            if (nfds == 2 && pfds[1].revents & POLLIN)
-                read_inotify(g_fs.inotify_fd);
-        }
-        for (size_t i = 0; i < HFS_MAX_CONN; i++)
-            if (g_fs.conns[i].fd >= 0)
-                conn_read(&g_fs.conns[i]);
-        if (ctx && ctx->conf.filesync.enabled && is_master(ctx)) {
-            uint64_t interval = (uint64_t)ctx->conf.filesync.interval_s * 1000u;
-            if (__atomic_load_n(&g_fs.dirty, __ATOMIC_ACQUIRE) ||
-                now_ms() - g_fs.last_push_ms >= interval)
-                push_snapshot();
+        for (size_t k = 0; k < (size_t)np; k++) {
+            int ci = conn_idx[k];
+            if (ci < 0) {
+                if (pfds[k].fd == g_fs.listen_fd && (pfds[k].revents & POLLIN))
+                    accept_peers(g_fs.listen_fd);
+                else if (pfds[k].fd == g_fs.inotify_fd && (pfds[k].revents & POLLIN))
+                    read_inotify(g_fs.inotify_fd);
+                continue;
+            }
+            fs_conn_t *c = &g_fs.conns[ci];
+            if (c->fd < 0)
+                continue;
+            if (c->connecting && (pfds[k].revents & POLLOUT)) {
+                int perr = 0;
+                socklen_t plen = sizeof(perr);
+                if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &perr, &plen) < 0 || perr != 0) {
+                    conn_close(c);
+                    continue;
+                }
+                c->connecting = false;
+                g_retry_backoff_ms = HFS_RECONNECT_MIN_MS;
+                fs_send_view(c);
+            }
+            if (pfds[k].revents & POLLOUT)
+                conn_write(c);
+            if (pfds[k].revents & POLLIN)
+                conn_read(c);
         }
     }
     for (size_t i = 0; i < HFS_MAX_CONN; i++)
@@ -710,19 +1249,14 @@ static void *fs_thread(void *arg)
 
 /* ---------- lifecycle ---------- */
 
-/* Role changes mark state dirty so the new master immediately pushes its
- * snapshot to peers instead of waiting for the periodic interval. */
 void hadc_filesync_on_role(hadc_ctx_t *ctx, hadc_role_t role)
 {
     (void)ctx;
     (void)role;
-    if (g_fs.started)
-        __atomic_store_n(&g_fs.dirty, true, __ATOMIC_RELEASE);
+    /* Pushing is now driven by inotify on the master and by the slave's VIEW
+     * on connect; no role-time work is needed here. */
 }
 
-/* Start the filesync thread if replication is enabled. Creates the listening
- * socket (nonblocking, required by accept_peers), the inotify watches and the
- * worker thread. Returns 0 when disabled or on success, -1 on setup failure. */
 int hadc_filesync_init(hadc_ctx_t *ctx)
 {
     if (!ctx || !ctx->conf.filesync.enabled || ctx->conf.filesync.port == 0)
@@ -741,8 +1275,7 @@ int hadc_filesync_init(hadc_ctx_t *ctx)
         close(fd);
         return -1;
     }
-    /* accept_peers() drains pending connections until accept4() returns EAGAIN,
-     * so the listening socket must be nonblocking or that loop blocks forever. */
+    /* accept_peers() drains until EAGAIN; the listen fd must be nonblocking. */
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0)
         fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -759,21 +1292,17 @@ int hadc_filesync_init(hadc_ctx_t *ctx)
             if (!stat(p, &st) && S_ISREG(st.st_mode)) {
                 snprintf(dir, sizeof(dir), "%s", p);
                 char *slash = strrchr(dir, '/');
-                if (slash)
-                    *slash = '\0';
-                else
-                    snprintf(dir, sizeof(dir), ".");
+                if (slash) *slash = '\0'; else snprintf(dir, sizeof(dir), ".");
             } else {
                 snprintf(dir, sizeof(dir), "%s", p);
             }
-            if (inotify_add_watch(ino, dir, IN_CLOSE_WRITE | IN_MOVED_TO |
-                                  IN_CREATE | IN_DELETE | IN_MODIFY) < 0)
+            if (inotify_add_watch(ino, dir, HFS_IN_MASK) < 0)
                 hadc_dbg("filesync: cannot watch %s: %s", dir, strerror(errno));
         }
     }
     g_fs.inotify_fd = ino;
     g_fs.stop = 0;
-    g_fs.last_push_ms = now_ms();
+    g_fs.n_local = collect_files(g_fs.local, HFS_MAX_FILES);
     if (pthread_create(&g_fs.thread, NULL, fs_thread, NULL) != 0) {
         hadc_warn("filesync: cannot start worker thread");
         close(fd);
@@ -790,8 +1319,6 @@ int hadc_filesync_init(hadc_ctx_t *ctx)
     return 0;
 }
 
-/* Stop the worker and release all descriptors it owns. Joining the thread
- * guarantees no callback runs after this returns. */
 void hadc_filesync_shutdown(void)
 {
     if (!g_fs.started)

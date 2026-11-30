@@ -1446,6 +1446,10 @@ int main(int argc, char **argv)
             hadc_gwping_start(ctx);
         }
         hadc_conntrack_notify_role(ctx, HADC_ROLE_UNKNOWN, ctx->role);
+        /* Apply the current role to external notify scripts at startup too:
+         * shutdown posts STOP, so without this a restarted master never
+         * re-starts services that the hook owns (Kea, named). */
+        hadc_notify_role(ctx, HADC_ROLE_UNKNOWN, ctx->role, "startup");
     }
     hadc_dhcpcore_start(ctx); /* master-only; no-op on slaves */
 
