@@ -712,7 +712,7 @@ void hadc_executor_desired(hadc_ctx_t *ctx, const hadc_lease_t *lease, hadc_desi
         if (rgw.s_addr != 0)
             out->backup_gateway = rgw;
     }
-    bool master_like = (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
+    bool master_like = (hadc_role_claims_master(ctx->role));
     bool forwarding = hadc_route_forwarding(ctx);
     bool demote_hold = (ctx->role == HADC_ROLE_DEMOTING && ctx->handoff_forward_hold);
     struct in_addr demote_via = demote_route_nexthop(ctx);
@@ -1774,7 +1774,7 @@ int hadc_executor_collect_vip_neighs(hadc_ctx_t *ctx, bool force_push)
     if (!g_sk || !ctx->conf.cluster.neighbor_sync || ctx->conf.n_members == 0 ||
         ctx->conf.cluster.neighbor_sync_max == 0)
         goto out_unlock;
-    if (ctx->role != HADC_ROLE_MASTER && ctx->role != HADC_ROLE_PROMOTING)
+    if (!hadc_role_claims_master(ctx->role))
         goto out_unlock;
     if (hadc_nl_alloc_caches(g_sk, &lcache, NULL, NULL, &ncache) < 0 || !lcache || !ncache)
         goto out_unlock;
@@ -2255,7 +2255,7 @@ void hadc_executor_audit_tick(hadc_ctx_t *ctx)
 {
     hadc_maint_lock();
     if (ctx->conf.cluster.neighbor_sync &&
-        (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)) {
+        (hadc_role_claims_master(ctx->role))) {
         uint64_t now = (uint64_t)hadc_now_ms();
         uint64_t iv = (uint64_t)ctx->conf.cluster.neighbor_sync_resync_s * 1000ULL;
         bool never = (ctx->vip_neigh_last_resync_ms == 0);
@@ -2420,7 +2420,7 @@ static void monitor_ready(hadc_ctx_t *ctx, int fd)
         g_mon_pending = true;
     }
     if ((full || neigh) && ctx && ctx->conf.cluster.neighbor_sync &&
-        (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING))
+        (hadc_role_claims_master(ctx->role)))
         g_vip_neigh_pending = true;
     hadc_maint_unlock();
 }
@@ -2942,7 +2942,7 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
      * apply.ddclient at a name not ending in 'd' (e.g. a ddclient-run symlink)
      * and pass its config file explicitly; then a plain run updates once (its
      * cache dedups a no-change run) and exits. */
-    if (!fatal && (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) && ctx->conf.apply.ddclient[0] && desired->present &&
+    if (!fatal && (hadc_role_claims_master(ctx->role)) && ctx->conf.apply.ddclient[0] && desired->present &&
         (!prev || !prev->present || prev->address.s_addr != desired->address.s_addr)) {
         char *argv[5] = { ctx->conf.apply.ddclient, (char *)"--file", (char *)"/etc/ddclient.conf",
             (char *)"-syslog", NULL };

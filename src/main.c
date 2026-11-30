@@ -197,7 +197,7 @@ static void periodic_ready(hadc_ctx_t *ctx, int fd)
     }
     /* Deferred promotion (takeover handshake): the ack wait expired, so announce
      * ownership anyway (fallback to the pre-handshake behavior). */
-    if ((ctx->role == HADC_ROLE_PROMOTING || ctx->role == HADC_ROLE_MASTER) &&
+    if ((hadc_role_claims_master(ctx->role)) &&
         ctx->promotion_finalize_at_ms && now >= ctx->promotion_finalize_at_ms)
         hadc_promotion_finalize_complete(ctx, "takeover-ack-timeout");
     /* Offload audit/gwping/routing maintenance to the serialized worker so the
@@ -236,7 +236,7 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
 {
     struct signalfd_siginfo si;
     (void)!read(fd, &si, sizeof(si));
-    if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) {
+    if (hadc_role_claims_master(ctx->role)) {
         uint32_t t1, t2, t3;
         hadc_lease_remaining(&ctx->lease, (long long)time(NULL), &t1, &t2, &t3);
         hadc_info("shutdown: role=master lease state=%s renew_in=%us rebind_in=%us expire_in=%us",
@@ -255,7 +255,7 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
         ctx->running = false;
         return;
     }
-    bool is_master = (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
+    bool is_master = (hadc_role_claims_master(ctx->role));
     if (!force && is_master && !hadc_cluster_graceful_active(ctx)) {
         hadc_info("signal %u received; enabling graceful restart before shutdown", si.ssi_signo);
         hadc_cluster_set_graceful_restart(ctx, true);
@@ -301,7 +301,7 @@ static int cache_gw_mac(hadc_ctx_t *ctx)
 {
     uint8_t mac[HADC_MAC_LEN];
 
-    if (!(ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) || ctx->lease.gateway.s_addr == 0)
+    if (!(hadc_role_claims_master(ctx->role)) || ctx->lease.gateway.s_addr == 0)
         return 0;
     if (hadc_executor_observe_gw_mac(ctx, mac) != 0)
         return 0;
@@ -582,7 +582,7 @@ static void cb_carrier_return(void *arg)
 static void promotion_finalize(hadc_ctx_t *ctx, const char *reason)
 {
     hadc_role_t before = ctx->role;
-    if (before != HADC_ROLE_PROMOTING && before != HADC_ROLE_MASTER)
+    if (!hadc_role_claims_master(before))
         return;
     ctx->takeover_from[0] = '\0';
     hadc_executor_announce_cluster(ctx); /* configurable burst; switches L2 to us */
@@ -619,7 +619,7 @@ static void promotion_finalize(hadc_ctx_t *ctx, const char *reason)
  * now performs the conntrack ownership transition at the announce itself. */
 void hadc_promotion_finalize_complete(hadc_ctx_t *ctx, const char *reason)
 {
-    if (ctx->role != HADC_ROLE_PROMOTING && ctx->role != HADC_ROLE_MASTER)
+    if (!hadc_role_claims_master(ctx->role))
         return;
     ctx->promotion_finalize_at_ms = 0;
     ctx->takeover_from[0] = '\0';
@@ -635,7 +635,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
 
     if (old_role == new_role)
         return;
-    if (new_role == HADC_ROLE_PROMOTING || new_role == HADC_ROLE_MASTER) {
+    if (hadc_role_claims_master(new_role)) {
         /* PROMOTING for a live handoff; a SLAVE->MASTER transition is a
          * dead-master promotion. Both need the same dataplane sequence. */
         ctx->promotion_pending = true;
@@ -704,7 +704,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
          * master is announced ready via heartbeat or timeout. VIPs drop at demotion,
          * except with seamless-takeover steering where they stay assigned (ARP-reply
          * suppression active) until the hold completes. */
-        if (old_role == HADC_ROLE_MASTER || old_role == HADC_ROLE_PROMOTING) {
+        if (hadc_role_claims_master(old_role)) {
             hadc_gwping_stop(ctx);
             hadc_dhcpcore_stop(ctx);
         }
@@ -739,7 +739,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
         /* SLAVE or other: ensure not holding */
         ctx->handoff_forward_hold = false;
         ctx->steering_routes_ready = false;
-        if (old_role == HADC_ROLE_MASTER || old_role == HADC_ROLE_PROMOTING) {
+        if (hadc_role_claims_master(old_role)) {
             hadc_gwping_stop(ctx);
             hadc_dhcpcore_stop(ctx);
         }

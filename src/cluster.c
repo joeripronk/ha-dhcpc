@@ -106,7 +106,7 @@ static uint8_t role_wire_for(const hadc_ctx_t *ctx)
 }
 
 static bool role_is_master_ready(hadc_role_t r) { return r == HADC_ROLE_MASTER; }
-static bool role_claims_master(hadc_role_t r) { return r == HADC_ROLE_MASTER || r == HADC_ROLE_PROMOTING; }
+static bool role_claims_master(hadc_role_t r) { return hadc_role_claims_master(r); }
 
 /* Compact binary heartbeat (minimum-frame sized): 16-byte base + seen-nodes
  * bitmap, 64-byte Ethernet frame (the full field set stays within the 32-byte
@@ -161,7 +161,7 @@ bool hadc_route_forwarding(const hadc_ctx_t *ctx)
     if (!ctx)
         return false;
     uint64_t now = (uint64_t)hadc_now_ms();
-    if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)
+    if (hadc_role_claims_master(ctx->role))
         return true;
     if (ctx->role == HADC_ROLE_DEMOTING && ctx->handoff_forward_hold)
         return true;
@@ -621,7 +621,7 @@ void hadc_cluster_selfpipe_ready(hadc_ctx_t *ctx)
     HB_LOCK(ctx);
     bool gactive = (ctx->graceful_restart_until_ms != 0 &&
                     (uint64_t)hadc_realtime_ms() < ctx->graceful_restart_until_ms);
-    bool fire = ((ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) && ctx->conf.n_members >= 2 && !gactive);
+    bool fire = ((hadc_role_claims_master(ctx->role)) && ctx->conf.n_members >= 2 && !gactive);
     HB_UNLOCK(ctx);
     if (fire) {
         hadc_info("cluster: self-monitor requested demote (main loop)");
@@ -1094,7 +1094,7 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
         if (strcmp(msg.origin, ctx->conf.self) && !strcmp(msg.master_id, msg.origin) &&
             (role_claims_master(hadc_role_from_name(msg.role)))) {
             const hadc_member_t *om = member_by_id(ctx, msg.origin);
-            if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) {
+            if (hadc_role_claims_master(ctx->role)) {
                 bool peer_wins = om && (om->priority > ctx->conf.priority ||
                     (om->priority == ctx->conf.priority &&
                      strcmp(om->id, ctx->conf.self) < 0));
@@ -1252,7 +1252,7 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
                 /* PROMOTING is only meaningful with a live demoting peer to
                  * handshake with; a dead-master claim goes straight to MASTER. */
                 set_role(ctx, ours ? (handoff ? HADC_ROLE_PROMOTING : HADC_ROLE_MASTER)
-                                   : (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)
+                                   : (hadc_role_claims_master(ctx->role))
                                          ? HADC_ROLE_DEMOTING
                                          : HADC_ROLE_SLAVE);
                 hadc_persist_save(ctx);
@@ -1865,7 +1865,7 @@ int hadc_cluster_startup_gate(hadc_ctx_t *ctx)
 
     if (hadc_cluster_graceful_active(ctx))
         return 0;
-    if (ctx->role != HADC_ROLE_MASTER && ctx->role != HADC_ROLE_PROMOTING)
+    if (!hadc_role_claims_master(ctx->role))
         return 0;
     if (!cluster_startup_claim(ctx, claim, sizeof(claim)))
         return 0;
@@ -1929,7 +1929,7 @@ int hadc_cluster_promote(hadc_ctx_t *ctx, const char *new_master_id)
 
     if (!strcmp(ctx->conf.designated_master, target) &&
         ((handoff && (ctx->role == HADC_ROLE_SLAVE || ctx->role == HADC_ROLE_DEMOTING)) ||
-         (!handoff && (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)))) {
+         (!handoff && (hadc_role_claims_master(ctx->role))))) {
         hadc_dbg("cluster: promote(%s) is idempotent (already master/promoting)", target);
         return 0;
     }
@@ -1951,7 +1951,7 @@ int hadc_cluster_promote(hadc_ctx_t *ctx, const char *new_master_id)
     snprintf(ctx->conf.designated_master, HADC_NODE_ID_MAX, "%s", target);
     HB_UNLOCK(ctx);
     if (handoff) {
-        if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) {
+        if (hadc_role_claims_master(ctx->role)) {
             /* Controlled handoff: keep public IP/routing and forwarding briefly so
              * in-flight traffic and return paths survive until the new master is
              * ready. cb_role_change enters DEMOTING hold for handoff_hold_ms. */
@@ -2036,7 +2036,7 @@ int hadc_cluster_handoff(hadc_ctx_t *ctx)
      * restart or partition heal can resume. Returns 1 if a handoff was made. */
     if (hadc_cluster_graceful_active(ctx))
         return 0;
-    if (ctx->role != HADC_ROLE_MASTER && ctx->role != HADC_ROLE_PROMOTING)
+    if (!hadc_role_claims_master(ctx->role))
         return 0;
     age_peers(ctx);
     const hadc_member_t *best = best_alive(ctx, false);
@@ -2083,7 +2083,7 @@ int hadc_cluster_send_takeover_prep(hadc_ctx_t *ctx)
 
 int hadc_cluster_push_state(hadc_ctx_t *ctx, const hadc_lease_t *lease)
 {
-    if (ctx->udp_fd < 0 || (ctx->role != HADC_ROLE_MASTER && ctx->role != HADC_ROLE_PROMOTING))
+    if (ctx->udp_fd < 0 || (!hadc_role_claims_master(ctx->role)))
         return 0;
     /* Lease timers are absolute UTC anchors; push the full lease state. Build
      * and serialize once for all members (the message has no per-peer fields). */

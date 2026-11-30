@@ -138,7 +138,7 @@ static size_t routing_default_candidates(hadc_ctx_t *ctx)
 
 static bool local_master_alive(hadc_ctx_t *ctx)
 {
-    if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)
+    if (hadc_role_claims_master(ctx->role))
         return true;
     if (!ctx->conf.designated_master[0])
         return false;
@@ -151,24 +151,27 @@ static bool local_master_alive(hadc_ctx_t *ctx)
     return false;
 }
 
+static bool lease_healthy_bound(const hadc_ctx_t *ctx)
+{
+    return ctx->lease.address.s_addr != 0 && !hadc_gwping_unreachable() &&
+           (ctx->lease.state == HADC_LEASE_BOUND ||
+            ctx->lease.state == HADC_LEASE_RENEW ||
+            ctx->lease.state == HADC_LEASE_REBIND);
+}
+
 static bool local_working_default_path(hadc_ctx_t *ctx)
 {
     /* Primary healthy local default path available (not on backup). Local
      * working default always takes precedence over fabric-learned defaults. */
-    if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) {
-        return ctx->lease.address.s_addr != 0 && ctx->lease.gateway.s_addr != 0 &&
-               !hadc_gwping_unreachable() &&
-               (ctx->lease.state == HADC_LEASE_BOUND ||
-                ctx->lease.state == HADC_LEASE_RENEW ||
-                ctx->lease.state == HADC_LEASE_REBIND);
-    }
+    if (hadc_role_claims_master(ctx->role))
+        return lease_healthy_bound(ctx) && ctx->lease.gateway.s_addr != 0;
     /* Slaves have no primary DHCP default route of their own. */
     return false;
 }
 
 static bool on_backup_path(hadc_ctx_t *ctx)
 {
-    if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)
+    if (hadc_role_claims_master(ctx->role))
         return hadc_gwping_unreachable() || ctx->lease.address.s_addr == 0;
     return ctx->role == HADC_ROLE_SLAVE;
 }
@@ -1046,14 +1049,12 @@ struct in_addr hadc_routing_backup_gateway(hadc_ctx_t *ctx)
 
 void hadc_routing_reconcile(hadc_ctx_t *ctx, const char *reason)
 {
+    if (!ctx)
+        return;
     hadc_maint_lock();
     bool enabled = ctx->conf.routing.enabled;
-    bool master_owner = (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
-    bool healthy_bound = master_owner && ctx->lease.address.s_addr != 0 &&
-                         !hadc_gwping_unreachable() &&
-                         (ctx->lease.state == HADC_LEASE_BOUND ||
-                          ctx->lease.state == HADC_LEASE_RENEW ||
-                          ctx->lease.state == HADC_LEASE_REBIND);
+    bool master_owner = (hadc_role_claims_master(ctx->role));
+    bool healthy_bound = master_owner && lease_healthy_bound(ctx);
     /* A node that just handed off still receives traffic addressed to the old
      * VIP: keep the primary default route until the forwarding grace expires
      * instead of switching to slave/backup routing. */
@@ -1110,11 +1111,7 @@ void hadc_routing_reconcile(hadc_ctx_t *ctx, const char *reason)
      * During demotion handoff hold keep public /32 and default route advertised
      * and kernel default route retained until hold completes (VIPs already gone). */
     bool demote_hold = (ctx->role == HADC_ROLE_DEMOTING && ctx->handoff_forward_hold);
-    bool hold_bound = demote_hold && ctx->lease.address.s_addr != 0 &&
-                      !hadc_gwping_unreachable() &&
-                      (ctx->lease.state == HADC_LEASE_BOUND ||
-                       ctx->lease.state == HADC_LEASE_RENEW ||
-                       ctx->lease.state == HADC_LEASE_REBIND);
+    bool hold_bound = demote_hold && lease_healthy_bound(ctx);
     bool want_pub = false;
     if (enabled && ctx->conf.routing.advertise.public_ip32 != HADC_ADV_PUB_OFF && ctx->lease.address.s_addr != 0) {
         if (ctx->conf.routing.advertise.public_ip32 == HADC_ADV_PUB_ALWAYS)

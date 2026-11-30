@@ -41,6 +41,13 @@ static inline const char *hadc_role_name(hadc_role_t r)
     }
 }
 
+/* True for the role that claims the master role on the wire and in policy:
+ * fully-master or the transitional promoting state. */
+static inline bool hadc_role_claims_master(hadc_role_t r)
+{
+    return r == HADC_ROLE_MASTER || r == HADC_ROLE_PROMOTING;
+}
+
 static inline hadc_role_t hadc_role_from_name(const char *s)
 {
     if (!s)

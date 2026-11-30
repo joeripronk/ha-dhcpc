@@ -205,7 +205,7 @@ static uint64_t now_ms(void)
 
 static bool is_master(const hadc_ctx_t *ctx)
 {
-    return ctx && (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING);
+    return ctx && (hadc_role_claims_master(ctx->role));
 }
 
 static struct in_addr self_sync(const hadc_ctx_t *ctx)

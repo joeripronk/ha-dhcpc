@@ -122,7 +122,7 @@ static json_t *status_object(hadc_ctx_t *ctx)
         }
         json_array_append_new(cluster,
             json_pack("{s:s, s:b, s:o}", "interface", ci->interface, "owned",
-                       (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING), "addresses", addrs));
+                       (hadc_role_claims_master(ctx->role)), "addresses", addrs));
     }
     json_object_set_new(o, "cluster_addresses", cluster);
     json_object_set_new(o, "executor", hadc_executor_status());
@@ -334,7 +334,7 @@ static void handle_command(hadc_ctx_t *ctx, const char *line, int reply_fd, int 
             hadc_warn("ctl shutdown: shutting down without handoff");
             ctx->shutting_down = true;
             ctx->running = false;
-        } else if (ctx->role != HADC_ROLE_MASTER && ctx->role != HADC_ROLE_PROMOTING) {
+        } else if (!hadc_role_claims_master(ctx->role)) {
             /* A slave/demoting node has nothing to hand off; stop normally. */
             hadc_info("ctl shutdown: not master, shutting down");
             ctx->shutting_down = true;

@@ -256,9 +256,9 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
             hadc_gwping_start(ctx);
             return -1;
         }
-        if ((ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING) && cluster_addrs)
+        if ((hadc_role_claims_master(ctx->role)) && cluster_addrs)
             hadc_executor_announce_cluster(ctx);
-        if (ctx->role == HADC_ROLE_MASTER || ctx->role == HADC_ROLE_PROMOTING)
+        if (hadc_role_claims_master(ctx->role))
             hadc_gwping_start(ctx);
     } else if (routing_changed) {
         hadc_routing_reconcile(ctx, "reload");
