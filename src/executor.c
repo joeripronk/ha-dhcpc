@@ -528,11 +528,54 @@ int hadc_executor_init(hadc_ctx_t *ctx)
     return 0;
 }
 
-/* Canonical desired-state text for hashing: stable field order. */
+/* Escape exactly like jansson's compact dump so hashes stay stable. */
+static void canon_escape(const char *s, char *buf, size_t bufsz)
+{
+    size_t o = 0;
+    for (; *s && o + 1 < bufsz; s++) {
+        unsigned char c = (unsigned char)*s;
+        char tmp[8];
+        const char *e = NULL;
+        if (c == '"')
+            e = "\\\"";
+        else if (c == '\\')
+            e = "\\\\";
+        else if (c == '\b')
+            e = "\\b";
+        else if (c == '\f')
+            e = "\\f";
+        else if (c == '\n')
+            e = "\\n";
+        else if (c == '\r')
+            e = "\\r";
+        else if (c == '\t')
+            e = "\\t";
+        else if (c < 0x20) {
+            snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+            e = tmp;
+        }
+        if (e) {
+            size_t l = strlen(e);
+            if (o + l >= bufsz)
+                break;
+            memcpy(buf + o, e, l);
+            o += l;
+        } else {
+            buf[o++] = (char)c;
+        }
+    }
+    buf[o] = '\0';
+}
+
+/* Canonical desired-state text for hashing: stable field order, formatted
+ * directly into the caller's buffer (no jansson heap churn per reconcile). */
 static void canonical_desired(const hadc_desired_t *d, char *out, size_t outsz)
 {
     char addr[INET_ADDRSTRLEN], gw[INET_ADDRSTRLEN], backup[INET_ADDRSTRLEN];
     char via[INET_ADDRSTRLEN], sid[INET_ADDRSTRLEN], steer[INET_ADDRSTRLEN];
+    char esc[512];
+    size_t pos = 0;
+    bool trunc = false;
 
     hadc_ipv4_format(d->address, addr, sizeof(addr));
     hadc_ipv4_format(d->gateway, gw, sizeof(gw));
@@ -540,50 +583,78 @@ static void canonical_desired(const hadc_desired_t *d, char *out, size_t outsz)
     hadc_ipv4_format(d->default_via, via, sizeof(via));
     hadc_ipv4_format(d->server_id, sid, sizeof(sid));
     hadc_ipv4_format(d->steer_via, steer, sizeof(steer));
-    json_t *o = json_pack(
-        "{s:s, s:b, s:s, s:I, s:s, s:s, s:b, s:s, s:s, s:I, s:s, s:b, s:b, s:b, s:I, s:s, "
-        "s:s, s:b, s:I, s:b}",
-        "interface", d->interface, "present", d->present, "address", addr,
-        "prefixlen", (json_int_t)d->prefixlen, "gateway", gw, "backup_gateway",
-        backup, "backup_route", d->backup_route, "dns", "", "routes",
-        d->add_routes ? "yes" : "no", "link_state", (json_int_t)d->link_state,
-        "default_via", via, "slave_nft_block", d->slave_nft_block,
-        "slave_sync_wan", d->slave_sync_wan, "slave_wan_local_via_master", d->slave_wan_local_via_master,
-        "slave_wan_local_table", (json_int_t)d->slave_wan_local_table, "server_id", sid,
-        "steer_via", steer, "vip_hold_suppress", d->vip_hold_suppress,
-        "nat_bypass_mark", (json_int_t)d->nat_bypass_mark,
-        "nat_bypass_notrack", d->nat_bypass_notrack);
-    if (!o) {
-        /* A failed json_pack must never hash as the empty string: make it loud. */
-        snprintf(out, outsz, "UNHASHABLE");
-        return;
-    }
-    json_t *dns = json_array();
+
+#define CANON_APP(fmt, ...)                                                                     \
+    do {                                                                                      \
+        int w_ = snprintf(out + pos, outsz - pos, fmt, ##__VA_ARGS__);                        \
+        if (w_ < 0) {                                                                         \
+            trunc = true;                                                                    \
+        } else if ((size_t)w_ >= outsz - pos) {                                               \
+            trunc = true;                                                                    \
+            pos = outsz - 1;                                                                 \
+        } else                                                                               \
+            pos += (size_t)w_;                                                               \
+    } while (0)
+
+    canon_escape(d->interface, esc, sizeof(esc));
+    CANON_APP("{\"interface\":\"%s\"", esc);
+    CANON_APP(",\"present\":%s", d->present ? "true" : "false");
+    canon_escape(addr, esc, sizeof(esc));
+    CANON_APP(",\"address\":\"%s\"", esc);
+    CANON_APP(",\"prefixlen\":%u", d->prefixlen);
+    canon_escape(gw, esc, sizeof(esc));
+    CANON_APP(",\"gateway\":\"%s\"", esc);
+    canon_escape(backup, esc, sizeof(esc));
+    CANON_APP(",\"backup_gateway\":\"%s\"", esc);
+    CANON_APP(",\"backup_route\":%s", d->backup_route ? "true" : "false");
+    CANON_APP(",\"dns\":[");
     for (size_t i = 0; i < d->n_dns; i++) {
         char dbuf[INET_ADDRSTRLEN];
-        json_array_append_new(dns, json_string(hadc_ipv4_format(d->dns[i], dbuf, sizeof(dbuf))));
+        hadc_ipv4_format(d->dns[i], dbuf, sizeof(dbuf));
+        canon_escape(dbuf, esc, sizeof(esc));
+        CANON_APP("%s\"%s\"", i ? "," : "", esc);
     }
-    json_object_set_new(o, "dns", dns);
-    json_object_set_new(o, "cluster_present", json_boolean(d->cluster_addrs_present));
-    json_t *cifs = json_array();
+    CANON_APP("]");
+    CANON_APP(",\"routes\":\"%s\"", d->add_routes ? "yes" : "no");
+    CANON_APP(",\"link_state\":%u", d->link_state);
+    canon_escape(via, esc, sizeof(esc));
+    CANON_APP(",\"default_via\":\"%s\"", esc);
+    CANON_APP(",\"slave_nft_block\":%s", d->slave_nft_block ? "true" : "false");
+    CANON_APP(",\"slave_sync_wan\":%s", d->slave_sync_wan ? "true" : "false");
+    CANON_APP(",\"slave_wan_local_via_master\":%s", d->slave_wan_local_via_master ? "true" : "false");
+    CANON_APP(",\"slave_wan_local_table\":%d", d->slave_wan_local_table);
+    canon_escape(sid, esc, sizeof(esc));
+    CANON_APP(",\"server_id\":\"%s\"", esc);
+    canon_escape(steer, esc, sizeof(esc));
+    CANON_APP(",\"steer_via\":\"%s\"", esc);
+    CANON_APP(",\"vip_hold_suppress\":%s", d->vip_hold_suppress ? "true" : "false");
+    CANON_APP(",\"nat_bypass_mark\":%llu", (unsigned long long)d->nat_bypass_mark);
+    CANON_APP(",\"nat_bypass_notrack\":%s", d->nat_bypass_notrack ? "true" : "false");
+    CANON_APP(",\"cluster_present\":%s", d->cluster_addrs_present ? "true" : "false");
+    CANON_APP(",\"cluster_ifaces\":[");
     for (size_t i = 0; i < d->n_cluster_ifaces; i++) {
         const hadc_cluster_if_t *ci = &d->cluster_ifaces[i];
-        json_t *as = json_array();
+        canon_escape(ci->interface, esc, sizeof(esc));
+        CANON_APP("%s{\"interface\":\"%s\",\"addresses\":[", i ? "," : "", esc);
         for (size_t j = 0; j < ci->n_addrs; j++) {
             char caddr[INET_ADDRSTRLEN + 8];
             char ipbuf[INET_ADDRSTRLEN];
             hadc_ipv4_format(ci->addrs[j].address, ipbuf, sizeof(ipbuf));
             snprintf(caddr, sizeof(caddr), "%s/%u", ipbuf, ci->addrs[j].prefixlen);
-            json_array_append_new(as, json_string(caddr));
+            canon_escape(caddr, esc, sizeof(esc));
+            CANON_APP("%s\"%s\"", j ? "," : "", esc);
         }
-        json_array_append_new(cifs, json_pack("{s:s, s:o}", "interface", ci->interface,
-                                              "addresses", as));
+        CANON_APP("]}");
     }
-    json_object_set_new(o, "cluster_ifaces", cifs);
-    char *txt = json_dumps(o, JSON_PRESERVE_ORDER | JSON_COMPACT);
-    snprintf(out, outsz, "%s", txt ? txt : "");
-    free(txt);
-    json_decref(o);
+    CANON_APP("]");
+    CANON_APP("}");
+#undef CANON_APP
+
+    if (trunc) {
+        /* Must never hash as a truncated prefix silently: make it loud. */
+        snprintf(out, outsz, "UNHASHABLE");
+        hadc_warn("executor: canonical desired state overflowed %zu bytes", outsz);
+    }
 }
 
 /* Default-route nexthop: the lease gateway, or the master backup router while
@@ -1687,6 +1758,11 @@ static bool vip_neigh_collectable_ifindex(struct nl_cache *lcache, const char *i
 /* Collect resolved IPv4 neighbors on cluster/VIP interfaces (master-side). */
 int hadc_executor_collect_vip_neighs(hadc_ctx_t *ctx, bool force_push)
 {
+    /* Grow-only scratch for the next snapshot: a steady-state collect (no
+     * change) performs no heap work. The committed snapshot keeps its own
+     * allocation so cluster-side growth stays as before. */
+    static hadc_vip_neigh_t *s_scratch;
+    static size_t s_scratch_cap;
     struct nl_cache *lcache = NULL, *ncache = NULL;
     hadc_vip_neigh_t *out = NULL;
     size_t n = 0, cap = 0;
@@ -1704,9 +1780,14 @@ int hadc_executor_collect_vip_neighs(hadc_ctx_t *ctx, bool force_push)
         goto out_unlock;
 
     cap = ctx->conf.cluster.neighbor_sync_max;
-    out = calloc(cap, sizeof(*out));
-    if (!out)
-        goto out_unlock;
+    if (s_scratch_cap < cap) {
+        hadc_vip_neigh_t *grown = realloc(s_scratch, cap * sizeof(*s_scratch));
+        if (!grown)
+            goto out_unlock;
+        s_scratch = grown;
+        s_scratch_cap = cap;
+    }
+    out = s_scratch;
 
     /* iterate configured cluster interfaces and pick resolved neighbors.
      * Include usable states (REACHABLE/STALE/DELAY/PROBE/PERMANENT) so kernel
@@ -1791,7 +1872,6 @@ out_unlock:
     if (did_change)
         hadc_info("executor: vip neighbor snapshot updated (%zu entries)", log_n);
 
-    free(out);
     return rc;
 }
 
