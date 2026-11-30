@@ -424,7 +424,7 @@ static size_t collect_path(const char *base, bool recursive,
     DIR *d = opendir(base);
     if (!d)
         return 0;
-    struct dirent *de;
+    const struct dirent *de;
     while ((de = readdir(d)) != NULL && *n < cap) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
@@ -613,7 +613,6 @@ static bool fs_stage(fs_conn_t *c)
 
     hfs_update_t *u = c->cur;
     char *meta = NULL;
-    uint8_t buf[HFS_MAX_FRAME];
     if (u->kind == HFS_UP_VIEW) {
         fs_stage_frame(c, HFS_VIEW, u->data, (uint32_t)u->len);
         c->cur = NULL;
@@ -668,6 +667,7 @@ static bool fs_stage(fs_conn_t *c)
         free(meta);
         c->cur_began = true;
     } else if (c->cur_off < u->meta.size) {
+        uint8_t buf[HFS_MAX_FRAME];
         size_t chunk = u->meta.size - c->cur_off;
         if (chunk > HFS_MAX_FRAME - 4)
             chunk = HFS_MAX_FRAME - 4;
@@ -750,31 +750,47 @@ static void conn_close(fs_conn_t *c)
     }
 }
 
-/* Apply owner, permissions and timestamps to an existing file. chown goes
- * first because it clears setuid/setgid; times go last because write/rename
- * set mtime. */
-static void apply_metadata(const char *target, uint32_t mode, uint32_t uid,
-                           uint32_t gid, int64_t mtime_ns, int64_t atime_ns)
+/* Apply owner, permissions and timestamps through an open descriptor, so a
+ * path swap between check and use cannot redirect the changes. fchown goes
+ * first because it clears setuid/setgid; times go last because writes set
+ * mtime. */
+static void apply_metadata_fd(int fd, const char *target, uint32_t mode,
+                              uint32_t uid, uint32_t gid,
+                              int64_t mtime_ns, int64_t atime_ns)
 {
-    if (chown(target, (uid_t)uid, (gid_t)gid) != 0)
+    if (fchown(fd, (uid_t)uid, (gid_t)gid) != 0)
         hadc_warn("filesync: chown %s failed: %s", target, strerror(errno));
-    chmod(target, mode & 07777);
+    if (fchmod(fd, mode & 07777) != 0)
+        hadc_warn("filesync: chmod %s failed: %s", target, strerror(errno));
     struct timespec ts[2];
     ts[0].tv_sec = (time_t)(atime_ns / 1000000000LL);
     ts[0].tv_nsec = (long)(atime_ns % 1000000000LL);
     ts[1].tv_sec = (time_t)(mtime_ns / 1000000000LL);
     ts[1].tv_nsec = (long)(mtime_ns % 1000000000LL);
-    if (utimensat(AT_FDCWD, target, ts, 0) != 0)
+    if (futimens(fd, ts) != 0)
         hadc_warn("filesync: utimensat %s failed: %s", target, strerror(errno));
-    /* Check the result after the write: a failed chown/chmod/touch must not go
-     * unnoticed, and the file's attributes now match what the master holds. */
     struct stat st;
-    if (stat(target, &st) == 0) {
+    if (fstat(fd, &st) == 0) {
         int64_t got_mtime = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
         if ((st.st_mode & 07777) != (mode & 07777) || st.st_uid != (uid_t)uid ||
             st.st_gid != (gid_t)gid || got_mtime != mtime_ns)
             hadc_warn("filesync: attribute verify mismatch for %s", target);
     }
+}
+
+/* Metadata-only frame: apply to the existing file, again via fd. */
+static void apply_metadata(const char *target, uint32_t mode, uint32_t uid,
+                           uint32_t gid, int64_t mtime_ns, int64_t atime_ns)
+{
+    int fd = open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        hadc_warn("filesync: open %s for metadata: %s", target, strerror(errno));
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+        apply_metadata_fd(fd, target, mode, uid, gid, mtime_ns, atime_ns);
+    close(fd);
 }
 
 /* Verify digest, write to a temp file, fsync, then rename over the target.
@@ -814,6 +830,9 @@ static void apply_received_file(recv_file_t *f)
         }
         off += (size_t)n;
     }
+    if (!failed)
+        apply_metadata_fd(fd, f->temp, f->mode, f->uid, f->gid,
+                          f->mtime_ns, f->atime_ns);
     if (!failed && fsync(fd) != 0) {
         saved_errno = errno;
         failed = true;
@@ -832,8 +851,6 @@ static void apply_received_file(recv_file_t *f)
         unlink(f->temp);
         return;
     }
-    apply_metadata(f->target, f->mode, f->uid, f->gid,
-                   f->mtime_ns, f->atime_ns);
     hadc_info("filesync: applied %s (%u bytes)", f->target, f->size);
     hadc_notify_sync(g_fs.ctx, f->target);
 }
@@ -1184,7 +1201,7 @@ static void fs_send_view(fs_conn_t *c)
 static void accept_peers(int lfd)
 {
     for (;;) {
-        struct sockaddr_in from;
+        struct sockaddr_in from = {0};
         socklen_t flen = sizeof(from);
         int cfd = accept4(lfd, (struct sockaddr *)&from, &flen,
                           SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -1219,7 +1236,7 @@ static void read_inotify(int fd)
             return;
         bool changed = false;
         for (char *p = buf; p + sizeof(struct inotify_event) <= buf + n; ) {
-            struct inotify_event *ev = (struct inotify_event *)p;
+            const struct inotify_event *ev = (const struct inotify_event *)p;
             if (ev->mask & HFS_IN_MASK)
                 changed = true;
             p += sizeof(struct inotify_event) + ev->len;
@@ -1254,6 +1271,9 @@ static int fs_resize_conns(void)
     }
     for (size_t i = 0; i < want; i++)
         next[i].fd = -1;
+    /* A null pool implies no live slots, regardless of the stale count. */
+    if (!g_fs.conns)
+        g_fs.n_conns = 0;
     size_t keep = want < g_fs.n_conns ? want : g_fs.n_conns;
     for (size_t i = 0; i < keep; i++)
         next[i] = g_fs.conns[i];
@@ -1274,7 +1294,7 @@ static int fs_resize_conns(void)
 static void *fs_thread(void *arg)
 {
     (void)arg;
-    hadc_ctx_t *ctx = g_fs.ctx;
+    const hadc_ctx_t *ctx = g_fs.ctx;
     while (!g_fs.stop) {
         if (ctx && fs_resize_conns() != 0)
             hadc_warn("filesync: cannot resize connection pool");
@@ -1290,7 +1310,7 @@ static void *fs_thread(void *arg)
             conn_idx[np++] = -1;
         }
         for (size_t i = 0; i < g_fs.n_conns; i++) {
-            fs_conn_t *c = &g_fs.conns[i];
+            const fs_conn_t *c = &g_fs.conns[i];
             if (c->fd < 0)
                 continue;
             short ev = POLLIN;

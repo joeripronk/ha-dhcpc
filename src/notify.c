@@ -94,7 +94,7 @@ static void run_notify(void *arg)
     free(r);
 }
 
-static notify_req_t *notify_new(hadc_ctx_t *ctx, const char *script)
+static notify_req_t *notify_new(const hadc_ctx_t *ctx, const char *script)
 {
     if (!script || !script[0])
         return NULL;
