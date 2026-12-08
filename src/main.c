@@ -223,9 +223,11 @@ static void periodic_ready(hadc_ctx_t *ctx, int fd)
                 hadc_promotion_finalize_complete(ctx, "promotion-route-timeout");
             }
         } else {
-            hadc_promotion_finalize_complete(ctx, ctx->takeover_from[0]
-                                                       ? "takeover-ack-timeout"
-                                                       : "promotion-ready");
+            const char *reason = "promotion-ready";
+            if (ctx->takeover_from[0])
+                reason = ctx->promotion_ack_pending ? "takeover-ack-timeout"
+                                                    : "promotion-env-timeout";
+            hadc_promotion_finalize_complete(ctx, reason);
         }
     }
     /* Offload audit/gwping/routing maintenance to the serialized worker so the
@@ -318,9 +320,12 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
     if (si.ssi_signo == SIGTERM) {
         /* SIGTERM is the service-manager shutdown signal (stop/reboot). With no
          * live peer there is nothing to hand to, but refusing to exit would only
-         * delay the reboot until TimeoutStopSec/SIGKILL, so exit and withdraw. */
+         * delay the reboot until TimeoutStopSec/SIGKILL, so exit anyway. The
+         * master dataplane is deliberately left applied (see HA-DHCPC.md): a
+         * still-serving, if soon stale, master beats no service, and a reboot
+         * takes it down anyway. */
         hadc_warn("signal %u received; no live peer available for handoff, shutting down "
-                  "anyway (service is withdrawn)", si.ssi_signo);
+                  "anyway (master state stays applied)", si.ssi_signo);
         ctx->shutting_down = true;
         ctx->running = false;
     } else {
@@ -668,6 +673,7 @@ void hadc_promotion_finalize_complete(hadc_ctx_t *ctx, const char *reason)
     if (!hadc_role_claims_master(ctx->role))
         return;
     ctx->promotion_finalize_at_ms = 0;
+    ctx->promotion_ack_pending = false;
     ctx->promotion_route_wait_since_ms = 0;
     ctx->takeover_from[0] = '\0';
     promotion_finalize(ctx, reason);
@@ -723,6 +729,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
                     if (wait_ms < 1000)
                         wait_ms = 1000;
                     ctx->promotion_finalize_at_ms = (uint64_t)hadc_now_ms() + wait_ms;
+                    ctx->promotion_ack_pending = true;
                     deferred = true;
                     hadc_info("promotion: local env ready (public ip+routing verified, VIPs assigned, no GARP yet); signaled %s to steer via the /+1 routes; awaiting ack (budget %ums)",
                               ctx->takeover_from, wait_ms);

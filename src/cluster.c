@@ -390,6 +390,7 @@ static void set_role(hadc_ctx_t *ctx, hadc_role_t new_role)
          * next role announcement or fire a stale finalize deadline. */
         ctx->promotion_pending = false;
         ctx->promotion_finalize_at_ms = 0;
+        ctx->promotion_ack_pending = false;
         ctx->promotion_route_wait_since_ms = 0;
         ctx->takeover_from[0] = '\0';
     }
@@ -1067,8 +1068,11 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
     }
 
     /* Binary heartbeats have no room for graceful_restart_until_ms; only adopt
-     * from JSON messages that carry the field explicitly. */
+     * from JSON messages that carry the field explicitly. A window we discarded
+     * at the startup gate is not adopted back (the announcing master may still
+     * hold the window we announced before restarting). */
     if (m && msg.graceful_restart_until_ms != ctx->graceful_restart_until_ms &&
+        msg.graceful_restart_until_ms != ctx->graceful_ignored_until_ms &&
         strcmp(msg.origin, ctx->conf.self)) {
         bool from_master = msg.master_id[0] && !strcmp(msg.origin, msg.master_id);
         bool from_designated = ctx->conf.designated_master[0] &&
@@ -1247,6 +1251,7 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
                 if (ours && !handoff) {
                     /* no handshake to wait for */
                     ctx->promotion_finalize_at_ms = 0;
+                    ctx->promotion_ack_pending = false;
                     ctx->promotion_route_wait_since_ms = 0;
                 }
                 /* Adopt self-mastery via the full promotion flow so dataplane and
@@ -1896,11 +1901,15 @@ int hadc_cluster_startup_gate(hadc_ctx_t *ctx)
         ctx->role = HADC_ROLE_SLAVE;
         ctx->promotion_pending = false;
         ctx->promotion_finalize_at_ms = 0;
+        ctx->promotion_ack_pending = false;
         ctx->promotion_route_wait_since_ms = 0;
         ctx->takeover_from[0] = '\0';
         /* This node is no longer the restarting master, so its graceful window
          * must not keep suppressing its own failover if the adopted master dies
-         * before the window expires. Cleared locally only (peers keep theirs). */
+         * before the window expires. Cleared locally only (peers keep theirs);
+         * the discarded deadline is remembered so the master re-announcing that
+         * same window cannot restore it here. */
+        ctx->graceful_ignored_until_ms = ctx->graceful_restart_until_ms;
         ctx->graceful_restart_until_ms = 0;
     }
     HB_UNLOCK(ctx);
@@ -1998,6 +2007,7 @@ int hadc_cluster_promote(hadc_ctx_t *ctx, const char *new_master_id)
          * propagate_role announces it. PROMOTING is only for a live handoff. */
         ctx->takeover_from[0] = '\0';
         ctx->promotion_finalize_at_ms = 0;
+        ctx->promotion_ack_pending = false;
         ctx->promotion_route_wait_since_ms = 0;
         set_role(ctx, HADC_ROLE_MASTER);
     }

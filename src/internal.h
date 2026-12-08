@@ -38,6 +38,10 @@ struct hadc_ctx {
 
     /* graceful cluster restart: wall-clock ms deadline (0 = inactive). */
     uint64_t graceful_restart_until_ms;
+    /* Window discarded at the startup gate when following a live master: a
+     * re-announcement of exactly this deadline is ignored so it cannot restore
+     * the window and suppress our failover again. A new window is adopted. */
+    uint64_t graceful_ignored_until_ms;
 
     /* Startup restore of self-originated OSPF LSAs (persist load -> OSPF init).
      * persist_ospf_lsas is a json array [{type,id,seq,age,body_hex}]; NULL if
@@ -80,6 +84,10 @@ struct hadc_ctx {
      * anyway). steering_routes_ready is the demoting-side ack basis. */
     char takeover_from[HADC_NODE_ID_MAX];
     uint64_t promotion_finalize_at_ms;
+    /* True when promotion_finalize_at_ms is the takeover ack budget (a prep was
+     * actually sent to takeover_from); false when it only retries the WAN-path
+     * verification. Distinguishes the finalize reason for the log. */
+    bool promotion_ack_pending;
     /* First time a promotion announce was deferred because the public IP/default
      * route was not verified yet (0 = not waiting). Bounds the retry so a broken
      * WAN path cannot defer the announce forever. */

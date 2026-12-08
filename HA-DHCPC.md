@@ -133,6 +133,14 @@ Components:
   handoff for both). A SIGTERM never starts a graceful-restart window by itself:
   only an explicitly enabled window (`ctl graceful-restart enable`, as used by
   the deploy scripts) defers the handoff, so a host reboot still hands over.
+  When a SIGTERM finds no live peer to hand over to, the master exits anyway
+  instead of hanging until SIGKILL (a SIGINT still cancels the shutdown in that
+  case). The dataplane (VIPs, public IP, default route) is deliberately left
+  applied: a still-serving, if soon stale, master is preferred over no service,
+  the kernel keeps answering ARP for the VIPs, and a host reboot takes it all
+  down anyway. A later start resumes the master role from the persisted state;
+  on a plain `systemctl stop` without a reboot the VIPs therefore stay
+  configured until the service is started again.
 - **Cluster addresses (VIPs)** — configured per interface; only the master adds
   them, so the kernel answers ARP/NS for them. On promotion the master announces
   them with a gratuitous ARP (refreshing switch CAM/fdb, as VRRP does), so traffic
