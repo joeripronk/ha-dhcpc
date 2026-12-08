@@ -390,6 +390,7 @@ static void set_role(hadc_ctx_t *ctx, hadc_role_t new_role)
          * next role announcement or fire a stale finalize deadline. */
         ctx->promotion_pending = false;
         ctx->promotion_finalize_at_ms = 0;
+        ctx->promotion_route_wait_since_ms = 0;
         ctx->takeover_from[0] = '\0';
     }
     HB_UNLOCK(ctx);
@@ -1243,8 +1244,11 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
                 snprintf(ctx->takeover_from, sizeof(ctx->takeover_from), "%s",
                          (ours && handoff && strcmp(msg.origin, ctx->conf.self))
                              ? msg.origin : "");
-                if (ours && !handoff)
-                    ctx->promotion_finalize_at_ms = 0; /* no handshake to wait for */
+                if (ours && !handoff) {
+                    /* no handshake to wait for */
+                    ctx->promotion_finalize_at_ms = 0;
+                    ctx->promotion_route_wait_since_ms = 0;
+                }
                 /* Adopt self-mastery via the full promotion flow so dataplane and
                  * the DHCP engine are started; never jump straight to MASTER.
                  * When yielding mastership, enter DEMOTING so VIPs drop immediately
@@ -1430,7 +1434,11 @@ static bool master_is_alive(hadc_ctx_t *ctx, const char *id)
     if (!id || !*id)
         return false;
     if (!strcmp(id, ctx->conf.self))
-        return true;
+        /* We are only alive-as-master when we actually hold the role. A slave
+         * whose stale designated_master is itself must not count as a live
+         * master: that would stop it following the real master, syncing state
+         * and ever failing over. */
+        return hadc_role_claims_master(ctx->role);
     int idx = member_index(ctx, id); /* one scan, then index-aligned peers[] */
     return idx >= 0 && (size_t)idx < HADC_MEMBERS_MAX && ctx->peers[idx].alive;
 }
@@ -1523,8 +1531,9 @@ static void failover_check(hadc_ctx_t *ctx)
         return; /* single-node bootstrap is elect_check's job */
     if (!ctx->conf.designated_master[0])
         return;
-    if (!strcmp(ctx->conf.designated_master, ctx->conf.self))
-        return;
+    /* A self designation on a slave is a leftover from a persisted master role
+     * that was normalized to slave at startup. Do not treat it as a live master:
+     * that would disable failover (and the follow path) forever. */
     if (deadline == 0)
         deadline = 6000;
     if (now < g_no_elect_until_ms)
@@ -1862,9 +1871,8 @@ static void propagate_role(hadc_ctx_t *ctx)
 int hadc_cluster_startup_gate(hadc_ctx_t *ctx)
 {
     char claim[HADC_NODE_ID_MAX];
+    bool graceful;
 
-    if (hadc_cluster_graceful_active(ctx))
-        return 0;
     if (!hadc_role_claims_master(ctx->role))
         return 0;
     if (!cluster_startup_claim(ctx, claim, sizeof(claim)))
@@ -1876,12 +1884,31 @@ int hadc_cluster_startup_gate(hadc_ctx_t *ctx)
             self = &ctx->conf.members[i];
     if (!c || !self || !beats(c, ctx->conf.self, ctx->conf.priority))
         return 0;
+    /* A graceful restart resumes the persisted role, but it must never resume a
+     * second master: a live peer that outranks us and asserted itself wins. The
+     * gate runs before the dataplane is initialized, so during a graceful start
+     * the role is applied directly (no role hook); the startup pass below then
+     * applies the slave desired state and notifies the subsystems. */
+    graceful = hadc_cluster_graceful_active(ctx);
     HB_LOCK(ctx); /* hb thread snapshots it for the wire under lock */
     snprintf(ctx->conf.designated_master, sizeof(ctx->conf.designated_master), "%s", c->id);
+    if (graceful) {
+        ctx->role = HADC_ROLE_SLAVE;
+        ctx->promotion_pending = false;
+        ctx->promotion_finalize_at_ms = 0;
+        ctx->promotion_route_wait_since_ms = 0;
+        ctx->takeover_from[0] = '\0';
+        /* This node is no longer the restarting master, so its graceful window
+         * must not keep suppressing its own failover if the adopted master dies
+         * before the window expires. Cleared locally only (peers keep theirs). */
+        ctx->graceful_restart_until_ms = 0;
+    }
     HB_UNLOCK(ctx);
-    set_role(ctx, HADC_ROLE_SLAVE);
+    if (!graceful)
+        set_role(ctx, HADC_ROLE_SLAVE);
     hadc_info("startup: live master %s outranks us (%d > %d); following it instead of "
-              "resuming master", c->id, c->priority, ctx->conf.priority);
+              "resuming master%s", c->id, c->priority, ctx->conf.priority,
+              graceful ? " (graceful)" : "");
     return 1;
 }
 
@@ -1971,6 +1998,7 @@ int hadc_cluster_promote(hadc_ctx_t *ctx, const char *new_master_id)
          * propagate_role announces it. PROMOTING is only for a live handoff. */
         ctx->takeover_from[0] = '\0';
         ctx->promotion_finalize_at_ms = 0;
+        ctx->promotion_route_wait_since_ms = 0;
         set_role(ctx, HADC_ROLE_MASTER);
     }
     hadc_info("cluster: role change -> master=%s (this node: %s)", ctx->conf.designated_master,

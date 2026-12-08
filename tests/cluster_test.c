@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -177,6 +178,74 @@ int main(void)
         return fail("startup master did not request promotion");
     if (ctx.role != HADC_ROLE_SLAVE)
         return fail("startup decide changed the role itself");
+
+    /* A slave whose stale designated_master is itself is not a live master: it
+     * must still fail over instead of pinning itself as a zombie slave forever. */
+    hook_count = 0;
+    setup(&ctx);
+    ctx.role = HADC_ROLE_SLAVE;
+    ctx.peers[0].last_seen_ms = now_ms() - 5000; /* self-designated master is not live */
+    ctx.peers[1].alive = true;
+    ctx.peers[1].last_seen_ms = now_ms();
+    snprintf(ctx.peers[1].role_view, sizeof(ctx.peers[1].role_view), "slave");
+    snprintf(ctx.peers[1].master_view, sizeof(ctx.peers[1].master_view), "A");
+    ctx.peers[1].seen_known = true;
+    ctx.peers[1].seen_bits = 0x3;
+    hadc_cluster_heartbeat(&ctx);
+    if (hook_count != 1 || hook_new != HADC_ROLE_MASTER)
+        return fail("slave with designated_master=self did not fail over");
+
+    /* Startup gate during a graceful restart: the persisted master role must not
+     * resume a second master when a live peer that outranks us asserted itself
+     * during the window. Startup runs before the dataplane exists, so the gate
+     * applies the role directly instead of through the role hook. */
+    hook_count = 0;
+    setup(&ctx);
+    ctx.conf.members[1].priority = 50; /* B outranks A (10) */
+    inet_pton(AF_INET, "127.0.0.2", &ctx.conf.members[1].sync_address);
+    ctx.conf.cluster.startup_wait_ms = 100;
+    ctx.role = HADC_ROLE_MASTER;
+    ctx.graceful_restart_until_ms = realtime_ms() + 100000;
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in bind_addr = { .sin_family = AF_INET,
+                                     .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (rx < 0 || bind(rx, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0)
+        return fail("gate test: cannot bind loopback socket");
+    socklen_t alen = sizeof(bind_addr);
+    (void)getsockname(rx, (struct sockaddr *)&bind_addr, &alen);
+    ctx.conf.cluster.port = ntohs(bind_addr.sin_port);
+    ctx.udp_fd = rx;
+    {
+        int tx = socket(AF_INET, SOCK_DGRAM, 0);
+        uint8_t hb[17] = {0};
+        uint64_t ts = realtime_ms() & 0xffffffffu;
+        hb[0] = 0; /* binary heartbeat */
+        hb[1] = 1; /* origin: B */
+        hb[2] = 1; /* asserted master: B */
+        hb[3] = HADC_WIRE_ROLE_MASTER;
+        hb[12] = (uint8_t)(ts >> 24);
+        hb[13] = (uint8_t)(ts >> 16);
+        hb[14] = (uint8_t)(ts >> 8);
+        hb[15] = (uint8_t)ts;
+        hb[16] = 0x02; /* B heard itself */
+        struct sockaddr_in dst = { .sin_family = AF_INET,
+                                   .sin_port = htons(ctx.conf.cluster.port),
+                                   .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        if (tx < 0 || sendto(tx, hb, sizeof(hb), 0, (struct sockaddr *)&dst, sizeof(dst)) < 0)
+            return fail("gate test: cannot inject heartbeat");
+        close(tx);
+    }
+    hadc_cluster_startup_wait(&ctx);
+    if (hadc_cluster_startup_gate(&ctx) != 1)
+        return fail("gate did not follow an outranking master during graceful start");
+    if (ctx.role != HADC_ROLE_SLAVE)
+        return fail("gate left the role as master during graceful start");
+    if (strcmp(ctx.conf.designated_master, "B") != 0)
+        return fail("gate did not adopt the outranking master");
+    if (hook_count != 0)
+        return fail("gate ran the role hook before the dataplane was initialized");
+    close(ctx.udp_fd);
+    ctx.udp_fd = -1;
 
     printf("cluster_test: OK\n");
     return 0;

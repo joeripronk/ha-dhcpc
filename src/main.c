@@ -182,6 +182,12 @@ static void hb_selfpipe_ready(hadc_ctx_t *ctx, int fd)
 }
 
 static void handoff_hold_complete(hadc_ctx_t *ctx, const char *reason);
+static bool promotion_environment_ready(hadc_ctx_t *ctx);
+
+/* A promotion announce is deferred while the WAN path is not verified. Retry
+ * for at most this long: a route-less master cannot serve, but neither can a
+ * cluster left masterless forever once the old master is gone. */
+#define PROMOTION_ROUTE_MAX_WAIT_MS 30000
 
 static void periodic_ready(hadc_ctx_t *ctx, int fd)
 {
@@ -195,11 +201,33 @@ static void periodic_ready(hadc_ctx_t *ctx, int fd)
         if (now >= ctx->handoff_hold_until_ms)
             handoff_hold_complete(ctx, "handoff-hold-timeout");
     }
-    /* Deferred promotion (takeover handshake): the ack wait expired, so announce
-     * ownership anyway (fallback to the pre-handshake behavior). */
+    /* Deferred promotion: the handshake ack wait or the WAN-path retry expired.
+     * A takeover ack timeout announces anyway (documented fallback), but a
+     * dead-master promotion only announces once the public IP/default route is
+     * verified (bounded retry). The VIP addresses are already applied at this
+     * point; the retry defers the GARP/ready announce, not the address add. */
     if ((hadc_role_claims_master(ctx->role)) &&
-        ctx->promotion_finalize_at_ms && now >= ctx->promotion_finalize_at_ms)
-        hadc_promotion_finalize_complete(ctx, "takeover-ack-timeout");
+        ctx->promotion_finalize_at_ms && now >= ctx->promotion_finalize_at_ms) {
+        if (!ctx->takeover_from[0] && !promotion_environment_ready(ctx)) {
+            if (ctx->promotion_route_wait_since_ms == 0)
+                ctx->promotion_route_wait_since_ms = now ? now : 1;
+            if (now - ctx->promotion_route_wait_since_ms < PROMOTION_ROUTE_MAX_WAIT_MS) {
+                ctx->promotion_finalize_at_ms = now + 1000;
+                hadc_warn("promotion: public ip/default route still not verified; "
+                          "deferring announce (%llums of %ums waited)",
+                          (unsigned long long)(now - ctx->promotion_route_wait_since_ms),
+                          (unsigned)PROMOTION_ROUTE_MAX_WAIT_MS);
+            } else {
+                hadc_warn("promotion: public ip/default route not verified after %ums; "
+                          "announcing anyway", (unsigned)PROMOTION_ROUTE_MAX_WAIT_MS);
+                hadc_promotion_finalize_complete(ctx, "promotion-route-timeout");
+            }
+        } else {
+            hadc_promotion_finalize_complete(ctx, ctx->takeover_from[0]
+                                                       ? "takeover-ack-timeout"
+                                                       : "promotion-ready");
+        }
+    }
     /* Offload audit/gwping/routing maintenance to the serialized worker so the
      * main loop stays responsive to heartbeats. */
     hadc_maint_post_tick(ctx);
@@ -256,10 +284,11 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
         return;
     }
     bool is_master = (hadc_role_claims_master(ctx->role));
-    if (!force && is_master && !hadc_cluster_graceful_active(ctx)) {
-        hadc_info("signal %u received; enabling graceful restart before shutdown", si.ssi_signo);
-        hadc_cluster_set_graceful_restart(ctx, true);
-    }
+    /* Only an explicitly enabled graceful-restart window (ctl or deploy script)
+     * defers the handoff. Never enable one here: on a host reboot the kernel
+     * dataplane dies with the machine, so telling peers to suppress master
+     * switches would blackhole the VIPs until the window expires or the node
+     * returns. A plain SIGTERM instead hands the role to a live peer. */
     if (hadc_cluster_graceful_active(ctx)) {
         hadc_info("signal %u received; graceful restart active, shutting down without handoff/teardown", si.ssi_signo);
         ctx->shutting_down = true;
@@ -286,8 +315,18 @@ static void signal_ready(hadc_ctx_t *ctx, int fd)
         ctx->running = false;
         return;
     }
-    hadc_warn("signal %u received; no live peer available for handoff, shutdown cancelled "
-              "(use SIGTERM with sigterm_action=now or SIGKILL)", si.ssi_signo);
+    if (si.ssi_signo == SIGTERM) {
+        /* SIGTERM is the service-manager shutdown signal (stop/reboot). With no
+         * live peer there is nothing to hand to, but refusing to exit would only
+         * delay the reboot until TimeoutStopSec/SIGKILL, so exit and withdraw. */
+        hadc_warn("signal %u received; no live peer available for handoff, shutting down "
+                  "anyway (service is withdrawn)", si.ssi_signo);
+        ctx->shutting_down = true;
+        ctx->running = false;
+    } else {
+        hadc_warn("signal %u received; no live peer available for handoff, shutdown cancelled "
+                  "(use 'shutdown now'/'kill' to force)", si.ssi_signo);
+    }
 }
 
 /* DHCP engine callbacks (dhcpcore adapter -> daemon). */
@@ -579,6 +618,13 @@ static void cb_carrier_return(void *arg)
  * cluster addresses. */
 /* Complete the promotion announce: GARP burst, DHCP core start, ready (role
  * flip), then gateway probe. */
+static bool promotion_environment_ready(hadc_ctx_t *ctx)
+{
+    return ctx->lease.address.s_addr != 0 &&
+        ctx->lease.state != HADC_LEASE_NONE &&
+        hadc_executor_default_route_present(ctx);
+}
+
 static void promotion_finalize(hadc_ctx_t *ctx, const char *reason)
 {
     hadc_role_t before = ctx->role;
@@ -622,6 +668,7 @@ void hadc_promotion_finalize_complete(hadc_ctx_t *ctx, const char *reason)
     if (!hadc_role_claims_master(ctx->role))
         return;
     ctx->promotion_finalize_at_ms = 0;
+    ctx->promotion_route_wait_since_ms = 0;
     ctx->takeover_from[0] = '\0';
     promotion_finalize(ctx, reason);
     ctx->acked_version = ctx->lease.version;
@@ -662,9 +709,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
         hadc_executor_apply(ctx, &desired, "PROMOTE-VIPS");
         bool deferred = false;
         if (ctx->takeover_from[0]) {
-            bool verified = ctx->lease.address.s_addr != 0 &&
-                ctx->lease.state != HADC_LEASE_NONE &&
-                hadc_executor_default_route_present(ctx);
+            bool verified = promotion_environment_ready(ctx);
             if (!verified) {
                 hadc_warn("promotion: public ip/default route not verified before announcing VIPs; announcing without handshake");
             } else {
@@ -688,9 +733,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
             /* Dead-master promotion has no handshake peer, but still must not
              * announce VIPs/role=master without a working local WAN path. Retry
              * on the finalize deadline instead of committing a route-less master. */
-            bool verified = ctx->lease.address.s_addr != 0 &&
-                ctx->lease.state != HADC_LEASE_NONE &&
-                hadc_executor_default_route_present(ctx);
+            bool verified = promotion_environment_ready(ctx);
             if (verified) {
                 promotion_finalize(ctx, "PROMOTE");
             } else {

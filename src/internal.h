@@ -80,6 +80,10 @@ struct hadc_ctx {
      * anyway). steering_routes_ready is the demoting-side ack basis. */
     char takeover_from[HADC_NODE_ID_MAX];
     uint64_t promotion_finalize_at_ms;
+    /* First time a promotion announce was deferred because the public IP/default
+     * route was not verified yet (0 = not waiting). Bounds the retry so a broken
+     * WAN path cannot defer the announce forever. */
+    uint64_t promotion_route_wait_since_ms;
     bool steering_routes_ready;
 
     /* Heartbeat thread: the send cadence runs here so it is never blocked by

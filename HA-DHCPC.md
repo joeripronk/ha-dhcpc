@@ -130,7 +130,9 @@ Components:
   attempts a graceful master handoff before exit (if handoff is not possible,
   plain shutdown is refused while `shutdown now`/`kill` forces exit); on
   `SIGINT`/`SIGTERM` the daemon follows its configured signal action (default:
-  handoff on `SIGINT`, immediate shutdown on `SIGTERM`).
+  handoff for both). A SIGTERM never starts a graceful-restart window by itself:
+  only an explicitly enabled window (`ctl graceful-restart enable`, as used by
+  the deploy scripts) defers the handoff, so a host reboot still hands over.
 - **Cluster addresses (VIPs)** — configured per interface; only the master adds
   them, so the kernel answers ARP/NS for them. On promotion the master announces
   them with a gratuitous ARP (refreshing switch CAM/fdb, as VRRP does), so traffic

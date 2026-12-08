@@ -112,44 +112,50 @@ else
   fail "self LSAs not persisted at origination"
 fi
 
+# A master SIGTERM does not arm a graceful-restart window by itself (on a host
+# reboot the dataplane dies with the machine): it hands the role to a live peer
+# before exiting.
 kill -TERM "${PIDS[0]}"
 for _ in $(seq 1 12); do kill -0 "${PIDS[0]}" 2>/dev/null || break; sleep 1; done
 if kill -0 "${PIDS[0]}" 2>/dev/null; then fail "node1 did not exit on SIGTERM"; else pass "node1 exited on SIGTERM"; fi
+if grep -q 'handing the master role to node2 before shutdown' "$STATE/n1.log"; then
+  pass "node1 handed the role to node2 on SIGTERM"
+else
+  fail "node1 did not hand off on SIGTERM"
+fi
 if grep -q 'enabling graceful restart before shutdown' "$STATE/n1.log"; then
-  pass "node1 enabled graceful on signal"
+  fail "node1 armed graceful on SIGTERM"
 else
-  fail "node1 did not enable graceful"
+  pass "node1 did not arm graceful on SIGTERM"
 fi
-if grep -q 'graceful restart active, shutting down without handoff/teardown' "$STATE/n1.log"; then
-  pass "node1 skipped handoff/teardown"
-else
-  fail "node1 did handoff/teardown"
-fi
-sleep 4
+
+# The departing node cannot ack the takeover handshake, so node2 finalizes at
+# the ack budget and becomes master.
+sleep 8
 S2b=$(status "$NS2" "$STATE/n2")
-if printf %s "$S2b" | grep -q '"graceful_restart":{"active":true'; then
-  pass "peer sees graceful active"
+if printf %s "$S2b" | grep -q '"role":"master"'; then
+  pass "peer took over after the handoff"
 else
-  fail "peer does not see graceful"
+  fail "peer did not take over"
 fi
-if printf %s "$S2b" | grep -q '"role":"slave"'; then
-  pass "peer did not take over"
+if printf %s "$S2b" | grep -q '"graceful_restart":{"active":false'; then
+  pass "peer did not enter graceful"
 else
-  fail "peer changed role"
+  fail "peer entered graceful"
 fi
 
 start "$NS1" "$STATE/n1" "$STATE/n1-restart.log"
 sleep 14
 S1b=$(status "$NS1" "$STATE/n1")
-if printf %s "$S1b" | grep -q '"graceful_restart":{"active":true'; then
-  pass "graceful survives restart"
-else
-  fail "graceful lost on restart"
-fi
 if printf %s "$S1b" | grep -q '"neighbors_2way":1'; then
   pass "adjacency restored after restart"
 else
   fail "adjacency not restored"
+fi
+if printf %s "$S1b" | grep -q '"role":"slave"'; then
+  pass "restarted node rejoined as slave"
+else
+  fail "restarted node did not rejoin as slave"
 fi
 if printf %s "$S1b" | grep -q '"lsdb_self":[1-9]'; then
   pass "self LSAs restored"
@@ -157,20 +163,15 @@ else
   fail "self LSAs missing"
 fi
 
-ip netns exec "$NS1" "$BIN" --conf "$STATE/n1/ha-dhcpc.conf" \
-    --local-conf "$STATE/n1/ha-dhcpc-local.conf" ctl graceful-restart disable >/dev/null 2>&1 || true
+# The other master SIGTERM hands the role back.
 kill -TERM "${PIDS[1]}"
 for _ in $(seq 1 12); do kill -0 "${PIDS[1]}" 2>/dev/null || break; sleep 1; done
+sleep 8
 S1c=$(status "$NS1" "$STATE/n1")
-if printf %s "$S1c" | grep -q '"graceful_restart":{"active":false'; then
-  pass "slave restart did not arm graceful"
-else
-  fail "slave restart armed graceful"
-fi
 if printf %s "$S1c" | grep -q '"role":"master"'; then
-  pass "master unchanged by slave restart"
+  pass "handoff returned the role to node1"
 else
-  fail "master changed by slave restart"
+  fail "handoff did not return the role"
 fi
 
 printf 'result: %s passed, %s failed\n' "$PASS" "$FAIL"
