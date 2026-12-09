@@ -570,6 +570,45 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
         goto derr;
     }
 
+    out->vlan.set = false;
+    out->vlan.parent[0] = '\0';
+    out->vlan.id = 0;
+    {
+        json_t *vl = json_object_get(root, "vlan");
+        if (vl && !json_is_null(vl)) {
+            if (!json_is_object(vl)) {
+                snprintf(err, errlen, "config: vlan must be a mapping");
+                goto derr;
+            }
+            if (get_str(vl, "parent", out->vlan.parent, HADC_IFNAME_MAX, false, "vlan")) {
+                snprintf(err, errlen, "%s", g_errbuf);
+                goto derr;
+            }
+            long long vid = 0;
+            if (get_int(vl, "id", &vid, 0, false, "vlan")) {
+                snprintf(err, errlen, "%s", g_errbuf);
+                goto derr;
+            }
+            json_t *idv = json_object_get(vl, "id");
+            bool have_id = idv && !json_is_null(idv);
+            bool have_parent = out->vlan.parent[0] != '\0';
+            /* Both or neither: a half-specified vlan would otherwise be
+             * silently ignored, or silently become VLAN 0. */
+            if (have_parent != have_id) {
+                snprintf(err, errlen, "config: vlan needs both parent and id");
+                goto derr;
+            }
+            if (have_parent) {
+                if (vid < 0 || vid > 4094) {
+                    snprintf(err, errlen, "config: vlan.id out of range 0..4094");
+                    goto derr;
+                }
+                out->vlan.id = (uint16_t)vid;
+                out->vlan.set = true;
+            }
+        }
+    }
+
     const char *ll = "info";
     json_t *llv = json_object_get(root, "loglevel");
     if (llv && !json_is_string(llv)) {
@@ -699,6 +738,8 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                     ci = &out->cluster.ifaces[i];
                     ci->n_addrs = 0;
                     ci->ipv6_disable_set = false;
+                    ci->vlan_set = false;
+                    ci->mac_set = false;
                     break;
                 }
             if (!ci) {
@@ -716,6 +757,45 @@ int hadc_config_load(const char *base_path, const char *local_path, hadc_conf_t 
                 }
                 ci->ipv6_disable = json_is_true(if6);
                 ci->ipv6_disable_set = true;
+            }
+            if (json_is_object(list)) {
+                json_t *vl = json_object_get(list, "vlan");
+                if (vl && !json_is_null(vl)) {
+                    if (!json_is_object(vl)) {
+                        snprintf(err, errlen, "config: cluster.addresses.%s.vlan must be a mapping", ifname);
+                        goto derr;
+                    }
+                    char vparent[HADC_IFNAME_MAX] = "";
+                    long long vid = 0;
+                    if (get_str(vl, "parent", vparent, sizeof(vparent), false, "vlan")) {
+                        snprintf(err, errlen, "%s", g_errbuf);
+                        goto derr;
+                    }
+                    if (get_int(vl, "id", &vid, 0, false, "vlan")) {
+                        snprintf(err, errlen, "%s", g_errbuf);
+                        goto derr;
+                    }
+                    if (!vparent[0]) {
+                        snprintf(err, errlen, "config: cluster.addresses.%s.vlan needs a parent", ifname);
+                        goto derr;
+                    }
+                    if (vid < 0 || vid > 4094) {
+                        snprintf(err, errlen, "config: cluster.addresses.%s.vlan.id out of range 0..4094", ifname);
+                        goto derr;
+                    }
+                    snprintf(ci->vlan_parent, sizeof(ci->vlan_parent), "%s", vparent);
+                    ci->vlan_id = (uint16_t)vid;
+                    ci->vlan_set = true;
+                }
+                json_t *macv = json_object_get(list, "mac");
+                if (macv && !json_is_null(macv)) {
+                    if (!json_is_string(macv) ||
+                        parse_mac(json_string_value(macv), ci->mac) != 0) {
+                        snprintf(err, errlen, "config: cluster.addresses.%s.mac must be a MAC address", ifname);
+                        goto derr;
+                    }
+                    ci->mac_set = true;
+                }
             }
             json_t *e;
             size_t idx;

@@ -99,6 +99,14 @@ typedef struct {
     size_t n_addrs;
     bool ipv6_disable_set; /* interface override present */
     bool ipv6_disable;
+    /* Optional interface provisioning (master only), mirroring the DHCP
+     * interface: create the interface as a VLAN when absent and/or set its
+     * MAC. No-op when the interface already exists (e.g. netplan/OpenWrt). */
+    bool vlan_set;
+    char vlan_parent[HADC_IFNAME_MAX];
+    uint16_t vlan_id;
+    bool mac_set;
+    uint8_t mac[HADC_MAC_LEN];
 } hadc_cluster_if_t;
 
 

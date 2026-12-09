@@ -279,6 +279,50 @@ int main(void)
             ok("unset ddclient is off");
     }
 
+    /* vlan: optional interface creation; absent is off, bad id refused */
+    {
+        char with_vl[2048];
+        snprintf(with_vl, sizeof(with_vl), "%svlan:\n  parent: enp7s0\n  id: 300\n", BASE_NOMAC);
+        write_file(base, with_vl);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0) {
+            printf("config_test: %s\n", err);
+            return 1;
+        }
+        if (!conf.vlan.set || conf.vlan.id != 300 || strcmp(conf.vlan.parent, "enp7s0") != 0)
+            fail("vlan block parsed");
+        else
+            ok("vlan block parsed");
+    }
+    {
+        write_file(base, BASE_NOMAC);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0) {
+            printf("config_test: %s\n", err);
+            return 1;
+        }
+        if (conf.vlan.set)
+            fail("unset vlan leaves interface creation to the platform");
+        else
+            ok("unset vlan leaves interface creation to the platform");
+    }
+    {
+        char bad[] = "self: node-a\ndesignated_master: node-a\nmaster_mac: \"aa:bb:cc:dd:ee:ff\"\n"
+                     "interface: eth0\nvlan:\n  parent: enp7s0\n  id: 5000\n";
+        write_file(base, bad);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) == 0)
+            fail("out-of-range vlan.id should be refused");
+        else
+            ok("out-of-range vlan.id refused");
+    }
+    {
+        char bad[] = "self: node-a\ndesignated_master: node-a\nmaster_mac: \"aa:bb:cc:dd:ee:ff\"\n"
+                     "interface: eth0\nvlan:\n  id: 300\n";
+        write_file(base, bad);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) == 0)
+            fail("vlan with id but no parent should be refused");
+        else
+            ok("half-specified vlan refused");
+    }
+
     /* backup_gateway: parsed from apply, overlay wins, unset is off, bad
      * values are refused */
     {
@@ -605,6 +649,51 @@ int main(void)
         } else {
             ok("cluster addresses object form: addresses + disable_ipv6");
         }
+    }
+
+    {
+        char cbuf[4096];
+        snprintf(cbuf, sizeof(cbuf),
+                 "%s"
+                 "cluster:\n"
+                 "  addresses:\n"
+                 "    vrrp:\n"
+                 "      addresses: [172.16.11.254/24]\n"
+                 "      vlan: { parent: untagged, id: 11 }\n"
+                 "      mac: \"00:11:22:33:44:55\"\n",
+                 BASE_NOMAC);
+        write_file(base, cbuf);
+        unlink(local);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) != 0) {
+            printf("config_test: %s\n", err);
+            fail("cluster addresses vlan/mac load");
+        } else if (conf.cluster.n_ifaces != 1 || !conf.cluster.ifaces[0].vlan_set ||
+                   conf.cluster.ifaces[0].vlan_id != 11 ||
+                   strcmp(conf.cluster.ifaces[0].vlan_parent, "untagged") != 0 ||
+                   !conf.cluster.ifaces[0].mac_set || conf.cluster.ifaces[0].mac[0] != 0x00 ||
+                   conf.cluster.ifaces[0].mac[5] != 0x55) {
+            fail("cluster addresses vlan/mac values");
+        } else {
+            ok("cluster addresses object form: vlan + mac");
+        }
+    }
+
+    {
+        char cbuf[4096];
+        snprintf(cbuf, sizeof(cbuf),
+                 "%s"
+                 "cluster:\n"
+                 "  addresses:\n"
+                 "    vrrp:\n"
+                 "      addresses: [172.16.11.254/24]\n"
+                 "      vlan: { id: 11 }\n",
+                 BASE_NOMAC);
+        write_file(base, cbuf);
+        unlink(local);
+        if (hadc_config_load(base, local, &conf, err, sizeof(err)) == 0)
+            fail("cluster addresses vlan without parent should be refused");
+        else
+            ok("cluster addresses vlan without parent refused");
     }
 
     {

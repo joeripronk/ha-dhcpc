@@ -247,6 +247,25 @@ int main(void)
     close(ctx.udp_fd);
     ctx.udp_fd = -1;
 
+    /* has_peers: only true when a member other than self is configured, so a
+     * standalone node does not wait for heartbeats that can never arrive. */
+    {
+        hadc_ctx_t c;
+        memset(&c, 0, sizeof(c));
+        snprintf(c.conf.self, sizeof(c.conf.self), "A");
+        c.conf.n_members = 1;
+        snprintf(c.conf.members[0].id, HADC_NODE_ID_MAX, "A");
+        if (hadc_cluster_has_peers(&c))
+            return fail("has_peers true with only self");
+        c.conf.n_members = 2;
+        snprintf(c.conf.members[1].id, HADC_NODE_ID_MAX, "B");
+        if (!hadc_cluster_has_peers(&c))
+            return fail("has_peers false with a peer");
+        c.conf.n_members = 0;
+        if (hadc_cluster_has_peers(&c))
+            return fail("has_peers true with no members");
+    }
+
     printf("cluster_test: OK\n");
     return 0;
 }

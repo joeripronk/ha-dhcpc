@@ -1199,10 +1199,20 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
             hadc_dbg("cluster: ctl_promote from %s ignored (role=%s)", msg.origin, hadc_role_name(ctx->role));
         }
     } else if (!strcmp(msg.type, HADC_MSG_ROLE_CHANGE)) {
-        hadc_info("sync: role_change from %s: master is now %s", msg.origin, msg.new_master);
+        /* A claim we already follow is a fixed point: do not re-log it or
+         * re-propagate, or peers that agree keep echoing the same message to
+         * each other (a storm of "master is now X" during a promote). */
+        bool unchanged = msg.new_master[0] &&
+                         !strcmp(msg.new_master, ctx->conf.designated_master);
+        if (unchanged)
+            hadc_dbg("sync: role_change from %s: master already %s", msg.origin, msg.new_master);
+        else
+            hadc_info("sync: role_change from %s: master is now %s", msg.origin, msg.new_master);
         if (hadc_cluster_graceful_active(ctx)) {
-            hadc_info("cluster: role_change from %s ignored (graceful restart active)", msg.origin);
-        } else if (msg.new_master[0]) {
+            if (!unchanged)
+                hadc_info("cluster: role_change from %s ignored (graceful restart active)",
+                          msg.origin);
+        } else if (msg.new_master[0] && !unchanged) {
             age_peers(ctx);
             const hadc_member_t *claim = member_by_id(ctx, msg.new_master);
             bool ours = !strcmp(msg.new_master, ctx->conf.self);
@@ -2160,6 +2170,14 @@ int cluster_startup_claim(hadc_ctx_t *ctx, char *out, size_t outsz)
     return 1;
 }
 
+bool hadc_cluster_has_peers(const hadc_ctx_t *ctx)
+{
+    for (size_t i = 0; i < ctx->conf.n_members; i++)
+        if (strcmp(ctx->conf.members[i].id, ctx->conf.self))
+            return true;
+    return false;
+}
+
 static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
 {
     struct {
@@ -2170,11 +2188,7 @@ static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
     } seen[HADC_MEMBERS_MAX] = {0};
     size_t n_seen = 0;
 
-    size_t others = 0;
-    for (size_t i = 0; i < ctx->conf.n_members; i++)
-        if (strcmp(ctx->conf.members[i].id, ctx->conf.self))
-            others++;
-    if (ctx->udp_fd < 0 || others == 0)
+    if (ctx->udp_fd < 0 || !hadc_cluster_has_peers(ctx))
         return 0;
 
     for (size_t i = 0; i < ctx->conf.n_members; i++) {

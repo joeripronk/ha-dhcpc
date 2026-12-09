@@ -71,6 +71,10 @@ typedef struct hadc_executor hadc_executor_t;
 
 int hadc_executor_init(hadc_ctx_t *ctx);
 
+/* Stop the background hook-dispatch thread (if it ever started): drops queued
+ * hooks, lets the in-flight one finish, and joins. Call once at shutdown. */
+void hadc_executor_hooks_stop(void);
+
 /* Build desired state from a lease (empty lease => present=false). */
 void hadc_executor_desired(hadc_ctx_t *ctx, const hadc_lease_t *lease,
                            hadc_desired_t *out);
@@ -105,6 +109,12 @@ void hadc_executor_verify_routes(const char *reason);
  * (-1 = not verified yet, 0 = live state matches desired, 1 = drift seen),
  * reconciliations performed, and whether the rtnetlink monitor is active. */
 json_t *hadc_executor_status(void);
+
+/* Create the DHCP interface as a VLAN on the configured parent when it does
+ * not already exist (config `vlan:` block). No-op when the interface is present
+ * or no vlan is configured. Lets ha-dhcpc own the interface instead of a
+ * platform network manager. */
+int hadc_executor_ensure_link(hadc_ctx_t *ctx);
 
 /* Bring the interface up if it is administratively down (RTM_SETLINK, no-op
  * when already up). Called on promotion: the new master must be able to

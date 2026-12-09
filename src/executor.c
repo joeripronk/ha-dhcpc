@@ -5,9 +5,11 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <pthread.h>
 #include <jansson.h>
 #include <linux/if.h>
 #include <linux/if_arp.h>
+#include <linux/ethtool.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <linux/neighbour.h>
@@ -15,6 +17,7 @@
 #include <linux/sockios.h>
 #include <netlink/netlink.h>
 #include <netlink/route/link.h>
+#include <netlink/route/link/vlan.h>
 #include <netlink/route/neighbour.h>
 #include <netlink/route/route.h>
 #include <netlink/route/addr.h>
@@ -38,6 +41,8 @@
 static int nl_addr_add(struct nl_sock *sk, int ifindex, const struct in_addr *ip,
                        unsigned prefixlen);
 static int nl_link_set_state(struct nl_sock *sk, int ifindex, bool up);
+static int ensure_vlan_link(const char *ifname, const char *parent_name, uint16_t vlan_id);
+static void reconcile_cluster_mac(const hadc_cluster_if_t *ci, bool master);
 static int verify_desired(hadc_ctx_t *ctx, const hadc_desired_t *d,
                           const hadc_desired_t *prev);
 static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
@@ -644,7 +649,18 @@ static void canonical_desired(const hadc_desired_t *d, char *out, size_t outsz)
             canon_escape(caddr, esc, sizeof(esc));
             CANON_APP("%s\"%s\"", j ? "," : "", esc);
         }
-        CANON_APP("]}");
+        CANON_APP("]");
+        if (ci->vlan_set) {
+            canon_escape(ci->vlan_parent, esc, sizeof(esc));
+            CANON_APP(",\"vlan_parent\":\"%s\",\"vlan_id\":%u", esc, ci->vlan_id);
+        }
+        if (ci->mac_set) {
+            char mbuf[18];
+            snprintf(mbuf, sizeof(mbuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                ci->mac[0], ci->mac[1], ci->mac[2], ci->mac[3], ci->mac[4], ci->mac[5]);
+            CANON_APP(",\"mac\":\"%s\"", mbuf);
+        }
+        CANON_APP("}");
     }
     CANON_APP("]");
     CANON_APP("}");
@@ -904,7 +920,9 @@ static void apply_cluster_addrs(hadc_ctx_t *ctx, struct nl_cache *lcache,
         int ifindex;
 
         if (!link) {
-            if (ci->n_addrs)
+            /* Slaves need not have the VIP interface; only warn when we are
+             * supposed to be holding the addresses on it. */
+            if (present && ci->n_addrs)
                 hadc_warn("executor: cluster interface %s not found", ci->interface);
             continue;
         }
@@ -1357,6 +1375,162 @@ static int nl_route_del_default_table(struct nl_sock *sk, uint32_t table, const 
     return nl_send_sync(sk, m); /* consumes m */
 }
 
+/* Non-blocking hook dispatch.
+ *
+ * run_hook used to fork and waitpid inline on the calling thread. That thread is
+ * the executor (often the maintenance worker), so a slow hook -- e.g. ddclient
+ * updating DDNS while the uplink is still coming up -- stalled route
+ * reconciliation for the hook's whole lifetime (observed: a ~2 min curl
+ * timeout blocked re-installing the default route after a soft-reboot). Instead
+ * the hook is copied into a job and handed to one dedicated "nanny" thread that
+ * runs hooks strictly one at a time, reaps the child, logs its exit and frees
+ * the job. The apply path returns immediately. */
+typedef struct hook_job {
+    struct hook_job *next;
+    char **argv;  /* NULL-terminated, owned */
+    char **envp;  /* NULL-terminated, owned */
+    char *reason; /* owned */
+} hook_job_t;
+
+static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_hook_cond = PTHREAD_COND_INITIALIZER;
+static hook_job_t *g_hook_head, *g_hook_tail;
+static pthread_t g_hook_thread;
+static bool g_hook_started;
+static bool g_hook_stop;
+
+static char *hook_strdup(const char *s)
+{
+    return strdup(s ? s : "");
+}
+
+static void hook_job_free(hook_job_t *j)
+{
+    if (!j)
+        return;
+    for (char **p = j->argv; p && *p; p++)
+        free(*p);
+    free(j->argv);
+    for (char **p = j->envp; p && *p; p++)
+        free(*p);
+    free(j->envp);
+    free(j->reason);
+    free(j);
+}
+
+static void hook_job_run(const hook_job_t *j)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        hadc_warn("executor: fork for hook %s failed: %s", j->argv[0], strerror(errno));
+        return;
+    }
+    if (pid == 0) {
+        execve(j->argv[0], j->argv, j->envp);
+        _exit(127); /* only async-signal-safe calls between fork and exec */
+    }
+    int status;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        hadc_warn("executor: hook %s (reason=%s) did not exit 0", j->argv[0], j->reason);
+    else
+        hadc_info("executor: hook %s done (reason=%s)", j->argv[0], j->reason);
+}
+
+static void *hook_worker_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_hook_lock);
+        while (!g_hook_head && !g_hook_stop)
+            pthread_cond_wait(&g_hook_cond, &g_hook_lock);
+        if (g_hook_stop && !g_hook_head) {
+            pthread_mutex_unlock(&g_hook_lock);
+            break;
+        }
+        hook_job_t *j = g_hook_head;
+        g_hook_head = j->next;
+        if (!g_hook_head)
+            g_hook_tail = NULL;
+        pthread_mutex_unlock(&g_hook_lock);
+        hook_job_run(j);
+        hook_job_free(j);
+    }
+    return NULL;
+}
+
+static void hook_enqueue(char *const argv[], char *const envp[], const char *reason)
+{
+    size_t na = 0, ne = 0;
+    while (argv[na])
+        na++;
+    while (envp[ne])
+        ne++;
+
+    hook_job_t *j = calloc(1, sizeof(*j));
+    if (!j)
+        return;
+    j->argv = calloc(na + 1, sizeof(char *));
+    j->envp = calloc(ne + 1, sizeof(char *));
+    j->reason = hook_strdup(reason);
+    if (!j->argv || !j->envp || !j->reason) {
+        hook_job_free(j);
+        return;
+    }
+    for (size_t i = 0; i < na; i++)
+        j->argv[i] = hook_strdup(argv[i]);
+    for (size_t i = 0; i < ne; i++)
+        j->envp[i] = hook_strdup(envp[i]);
+
+    pthread_mutex_lock(&g_hook_lock);
+    if (g_hook_stop) {
+        /* The nanny thread has been told to stop (shutdown): run this last hook
+         * inline rather than start a thread nobody will join. */
+        pthread_mutex_unlock(&g_hook_lock);
+        hook_job_run(j);
+        hook_job_free(j);
+        return;
+    }
+    if (!g_hook_started) {
+        if (pthread_create(&g_hook_thread, NULL, hook_worker_main, NULL) != 0) {
+            pthread_mutex_unlock(&g_hook_lock);
+            hadc_warn("executor: hook thread start failed; running %s inline", argv[0]);
+            hook_job_run(j); /* preserve behaviour, blocking, on thread failure */
+            hook_job_free(j);
+            return;
+        }
+        g_hook_started = true;
+    }
+    if (g_hook_tail)
+        g_hook_tail->next = j;
+    else
+        g_hook_head = j;
+    g_hook_tail = j;
+    pthread_cond_signal(&g_hook_cond);
+    pthread_mutex_unlock(&g_hook_lock);
+}
+
+void hadc_executor_hooks_stop(void)
+{
+    pthread_mutex_lock(&g_hook_lock);
+    if (!g_hook_started) {
+        pthread_mutex_unlock(&g_hook_lock);
+        return;
+    }
+    g_hook_stop = true;
+    /* Drop queued-but-unstarted jobs; the in-flight one finishes before join. */
+    hook_job_t *j = g_hook_head;
+    g_hook_head = g_hook_tail = NULL;
+    pthread_cond_signal(&g_hook_cond);
+    pthread_mutex_unlock(&g_hook_lock);
+    while (j) {
+        hook_job_t *next = j->next;
+        hook_job_free(j);
+        j = next;
+    }
+    pthread_join(g_hook_thread, NULL);
+    g_hook_started = false;
+}
+
 /* dhclient-script compatible hook environment. */
 static void run_hook(char *const argv[], const hadc_desired_t *prev,
     const hadc_desired_t *d, const char *reason)
@@ -1365,8 +1539,6 @@ static void run_hook(char *const argv[], const hadc_desired_t *prev,
     char e_dns[512];
     char *envp[9];
     size_t n = 0, pos;
-    pid_t pid;
-    int status;
 
     {
         char abuf[INET_ADDRSTRLEN], obuf[INET_ADDRSTRLEN], mbuf[INET_ADDRSTRLEN], gbuf[INET_ADDRSTRLEN];
@@ -1399,19 +1571,7 @@ static void run_hook(char *const argv[], const hadc_desired_t *prev,
     envp[n++] = e_dns;
     envp[n] = NULL;
 
-    pid = fork();
-    if (pid < 0) {
-        hadc_warn("executor: fork for hook %s failed", argv[0]);
-        return;
-    }
-    if (pid == 0) {
-        execve(argv[0], argv, envp);
-        _exit(127);
-    }
-    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        hadc_warn("executor: hook %s (reason=%s) did not exit 0", argv[0], reason);
-    else
-        hadc_info("executor: hook %s done (reason=%s)", argv[0], reason);
+    hook_enqueue(argv, envp, reason);
 }
 
 /* libnl's high-level addr builder always sends prefixlen 32 for primary
@@ -2490,6 +2650,26 @@ int hadc_executor_apply(hadc_ctx_t *ctx, const hadc_desired_t *desired, const ch
     return rc;
 }
 
+/* Master-only: make sure each configured VIP interface exists (creating it as a
+ * VLAN when configured) and carries its configured MAC, before we try to add
+ * addresses to it. Runs before the apply's link cache dump so the new link is
+ * visible to it. Best-effort: a failure is logged and the address step reports
+ * the missing interface. */
+static void provision_cluster_links(const hadc_desired_t *d)
+{
+    for (size_t i = 0; i < d->n_cluster_ifaces; i++) {
+        const hadc_cluster_if_t *ci = &d->cluster_ifaces[i];
+        /* The interface itself is only needed while the VIPs are present
+         * (master); slaves may not have it. */
+        if (d->cluster_addrs_present && ci->vlan_set)
+            (void)ensure_vlan_link(ci->interface, ci->vlan_parent, ci->vlan_id);
+        /* The custom MAC belongs to the master like the VIP address: on a
+         * slave the interface keeps its default MAC. */
+        if (ci->mac_set)
+            reconcile_cluster_mac(ci, d->cluster_addrs_present);
+    }
+}
+
 static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
     const char *reason, bool from_drift)
 {
@@ -2512,6 +2692,11 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
         g_applied_ok = false;
         return -1;
     }
+
+    /* The DHCP interface and any VIP interfaces may be ours to create; do it
+     * before dumping the link cache below so they appear in it. */
+    (void)hadc_executor_ensure_link(ctx);
+    provision_cluster_links(desired);
 
     /* Promise first: record the state we are about to make true, before any
      * netlink mutation. Teardown decisions below use the snapshot above, and
@@ -3405,6 +3590,77 @@ static int nl_link_set_state(struct nl_sock *sk, int ifindex, bool up)
     return nl_send_sync(sk, m); /* consumes m */
 }
 
+/* Create ifname as an 802.1Q VLAN on parent if it does not already exist.
+ * Idempotent and safe to call every apply: returns 0 when the link is present
+ * (OpenWrt, netplan, or created earlier). Takes the maintenance lock itself. */
+static int ensure_vlan_link(const char *ifname, const char *parent_name, uint16_t vlan_id)
+{
+    struct nl_cache *lcache = NULL;
+    struct rtnl_link *parent = NULL, *link = NULL, *existing = NULL;
+    int rc = -1;
+
+    hadc_maint_lock();
+    if (!g_sk) {
+        hadc_warn("executor: netlink socket not open");
+        hadc_maint_unlock();
+        return -1;
+    }
+    if (hadc_nl_alloc_caches(g_sk, &lcache, NULL, NULL, NULL) < 0 || !lcache) {
+        hadc_warn("executor: netlink cache dump failed");
+        hadc_maint_unlock();
+        return -1;
+    }
+    existing = idx_link_by_name(lcache, ifname);
+    if (existing) {
+        rc = 0; /* already present (OpenWrt, or created on a previous start) */
+        goto out;
+    }
+    parent = idx_link_by_name(lcache, parent_name);
+    if (!parent) {
+        hadc_warn("executor: vlan parent %s not found; cannot create %s",
+            parent_name, ifname);
+        goto out;
+    }
+    link = rtnl_link_alloc();
+    if (!link) {
+        hadc_warn("executor: rtnl_link_alloc failed");
+        goto out;
+    }
+    rtnl_link_set_name(link, ifname);
+    if (rtnl_link_set_type(link, "vlan") < 0) {
+        hadc_warn("executor: vlan link type unsupported by libnl");
+        goto out;
+    }
+    rtnl_link_vlan_set_id(link, vlan_id);
+    rtnl_link_set_link(link, rtnl_link_get_ifindex(parent));
+    int err = rtnl_link_add(g_sk, link, NLM_F_CREATE | NLM_F_EXCL);
+    if (err < 0) {
+        hadc_warn("executor: creating vlan %s.%u failed: %s",
+            parent_name, vlan_id, nl_geterror(err));
+        goto out;
+    }
+    hadc_info("executor: created vlan interface %s (parent %s id %u)",
+        ifname, parent_name, vlan_id);
+    rc = 0;
+out:
+    if (link)
+        rtnl_link_put(link);
+    if (parent)
+        rtnl_link_put(parent);
+    if (existing)
+        rtnl_link_put(existing);
+    nl_cache_drop(&lcache);
+    hadc_maint_unlock();
+    return rc;
+}
+
+int hadc_executor_ensure_link(hadc_ctx_t *ctx)
+{
+    if (!ctx->conf.vlan.set)
+        return 0;
+    return ensure_vlan_link(ctx->conf.interface, ctx->conf.vlan.parent, ctx->conf.vlan.id);
+}
+
 int hadc_executor_link_up(const char *ifname)
 {
     struct nl_cache *lcache = NULL;
@@ -3486,6 +3742,118 @@ int hadc_executor_ensure_mac(const char *ifname, const uint8_t mac[HADC_MAC_LEN]
 out:
     close(ctl);
     return rc;
+}
+
+static int read_iface_mac(const char *ifname, uint8_t out[HADC_MAC_LEN])
+{
+    struct ifreq ifr;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0)
+        return -1;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    int rc = ioctl(s, SIOCGIFHWADDR, &ifr);
+    close(s);
+    if (rc != 0)
+        return -1;
+    memcpy(out, ifr.ifr_hwaddr.sa_data, HADC_MAC_LEN);
+    return 0;
+}
+
+/* Permanent (burned-in) hardware address. VLANs and other virtual links report
+ * none, so callers fall back to the parent's MAC. */
+static int read_perm_mac(const char *ifname, uint8_t out[HADC_MAC_LEN])
+{
+    struct {
+        struct ethtool_perm_addr hdr;
+        uint8_t data[32];
+    } pa;
+    struct ifreq ifr;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0)
+        return -1;
+    memset(&pa, 0, sizeof(pa));
+    pa.hdr.cmd = ETHTOOL_GPERMADDR;
+    pa.hdr.size = sizeof(pa.data);
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    ifr.ifr_data = (void *)&pa;
+    int rc = ioctl(s, SIOCETHTOOL, &ifr);
+    close(s);
+    static const uint8_t zero[HADC_MAC_LEN];
+    if (rc != 0 || pa.hdr.size < HADC_MAC_LEN || !memcmp(pa.data, zero, HADC_MAC_LEN))
+        return -1;
+    memcpy(out, pa.data, HADC_MAC_LEN);
+    return 0;
+}
+
+/* The MAC an interface had before we overrode it, per process lifetime. Lets a
+ * demotion put the true default back even when we cannot re-derive it. */
+#define HADC_SAVED_MAC_MAX 8
+static struct {
+    char ifname[HADC_IFNAME_MAX];
+    uint8_t mac[HADC_MAC_LEN];
+    bool valid;
+} g_saved_mac[HADC_SAVED_MAC_MAX];
+
+static void saved_mac_remember(const char *ifname, const uint8_t mac[HADC_MAC_LEN])
+{
+    for (int i = 0; i < HADC_SAVED_MAC_MAX; i++)
+        if (g_saved_mac[i].valid && !strcmp(g_saved_mac[i].ifname, ifname))
+            return; /* keep the first-seen original */
+    for (int i = 0; i < HADC_SAVED_MAC_MAX; i++)
+        if (!g_saved_mac[i].valid) {
+            snprintf(g_saved_mac[i].ifname, sizeof(g_saved_mac[i].ifname), "%s", ifname);
+            memcpy(g_saved_mac[i].mac, mac, HADC_MAC_LEN);
+            g_saved_mac[i].valid = true;
+            return;
+        }
+}
+
+static bool saved_mac_lookup(const char *ifname, uint8_t out[HADC_MAC_LEN])
+{
+    for (int i = 0; i < HADC_SAVED_MAC_MAX; i++)
+        if (g_saved_mac[i].valid && !strcmp(g_saved_mac[i].ifname, ifname)) {
+            memcpy(out, g_saved_mac[i].mac, HADC_MAC_LEN);
+            return true;
+        }
+    return false;
+}
+
+static bool derive_default_mac(const hadc_cluster_if_t *ci, uint8_t out[HADC_MAC_LEN])
+{
+    uint8_t pm[HADC_MAC_LEN];
+    if (ci->vlan_set && read_iface_mac(ci->vlan_parent, pm) == 0) {
+        memcpy(out, pm, HADC_MAC_LEN); /* a VLAN inherits its parent's MAC */
+        return true;
+    }
+    if (read_perm_mac(ci->interface, out) == 0)
+        return true;
+    hadc_warn("executor: cannot determine default MAC for %s; leaving it unchanged",
+        ci->interface);
+    return false;
+}
+
+/* Master: enforce the configured VIP MAC. Slave: put the default MAC back (the
+ * custom MAC is master-only, like the VIP address). No-op when the interface is
+ * absent, which a slave commonly is. */
+static void reconcile_cluster_mac(const hadc_cluster_if_t *ci, bool master)
+{
+    uint8_t cur[HADC_MAC_LEN], want[HADC_MAC_LEN];
+
+    if (read_iface_mac(ci->interface, cur) != 0)
+        return;
+    if (master) {
+        memcpy(want, ci->mac, HADC_MAC_LEN);
+        if (memcmp(cur, want, HADC_MAC_LEN) != 0)
+            saved_mac_remember(ci->interface, cur);
+    } else if (!saved_mac_lookup(ci->interface, want) &&
+               !derive_default_mac(ci, want)) {
+        return;
+    }
+    if (memcmp(cur, want, HADC_MAC_LEN) == 0)
+        return;
+    (void)hadc_executor_ensure_mac(ci->interface, want);
 }
 
 struct default_route_scan {

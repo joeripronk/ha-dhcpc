@@ -98,6 +98,11 @@ int hadc_cluster_init(hadc_ctx_t *ctx);
  * threshold, or nothing to sync with). */
 int hadc_cluster_timesync(hadc_ctx_t *ctx);
 
+/* True when at least one cluster member other than this node is configured,
+ * i.e. when listening for peer heartbeats can actually learn something. A
+ * standalone node has no peers and must not delay startup waiting for them. */
+bool hadc_cluster_has_peers(const hadc_ctx_t *ctx);
+
 /* Normal (non-graceful) startup: same clock sync, but the listen window is
  * cluster.startup_wait_ms (defaults to the takeover ack budget). The node has
  * already been put into SLAVE role by the caller, so its heartbeats do not

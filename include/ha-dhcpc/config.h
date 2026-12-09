@@ -49,6 +49,16 @@ typedef struct {
 
     /* daemon settings */
     char interface[HADC_IFNAME_MAX];
+    /* Optional: let ha-dhcpc create the DHCP interface itself (a VLAN on
+     * `parent`) when it does not exist, instead of relying on the OS/network
+     * manager. When the interface is already present (e.g. OpenWrt
+     * br-lan.300) this is a no-op. set = false leaves interface creation to
+     * the platform. */
+    struct {
+        bool set;
+        char parent[HADC_IFNAME_MAX];
+        uint16_t id;
+    } vlan;
     hadc_log_level_t loglevel; /* debug|info|warn|err, default info */
     struct {
         uint16_t port;                 /* UDP cluster transport, shared link */

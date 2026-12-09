@@ -692,6 +692,7 @@ static void cb_role_change(void *arg, hadc_role_t old_role, hadc_role_t new_role
         /* PROMOTING for a live handoff; a SLAVE->MASTER transition is a
          * dead-master promotion. Both need the same dataplane sequence. */
         ctx->promotion_pending = true;
+        (void)hadc_executor_ensure_link(ctx);       /* recreate if it vanished */
         hadc_executor_link_up(ctx->conf.interface); /* the master must speak DHCP */
         hadc_lease_prepare_for_promotion(&ctx->lease);
         {
@@ -1316,7 +1317,6 @@ int main(int argc, char **argv)
         return 1;
     }
     hadc_log_set_level(ctx->conf.loglevel);
-    (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
 
     /* Initial role: obey persisted view, else the designated master in the
      * shared config. */
@@ -1394,8 +1394,11 @@ int main(int argc, char **argv)
         (!ctx->conf.designated_master[0] && ctx->conf.default_role_master) ||
         !strcmp(ctx->conf.designated_master, ctx->conf.self);
     if (!graceful_start && ctx->role != HADC_ROLE_SLAVE) {
-        hadc_info("startup: normal start; entering slave role to listen for peer "
-                  "heartbeats (wait %ums)", ctx->conf.cluster.startup_wait_ms);
+        if (hadc_cluster_has_peers(ctx))
+            hadc_info("startup: normal start; entering slave role to listen for peer "
+                      "heartbeats (wait %ums)", ctx->conf.cluster.startup_wait_ms);
+        else
+            hadc_info("startup: standalone (no peers); promoting without a heartbeat wait");
         ctx->role = HADC_ROLE_SLAVE;
     }
 
@@ -1443,8 +1446,9 @@ int main(int argc, char **argv)
         return 1;
     if (graceful_start)
         hadc_cluster_timesync(ctx); /* sync CLOCK_REALTIME with the cluster first */
-    else
+    else if (hadc_cluster_has_peers(ctx))
         hadc_cluster_startup_wait(ctx); /* slave: listen for a live master first */
+    /* standalone: no peers to listen for, so decide/promote immediately */
     bool startup_promote = false;
     if (!graceful_start)
         startup_promote = hadc_cluster_startup_decide(ctx, should_be_master) > 0;
@@ -1452,6 +1456,8 @@ int main(int argc, char **argv)
                                      * master seen during the window is followed */
     if (hadc_executor_init(ctx) != 0)
         return 1; /* before election: the role hook brings the link up */
+    (void)hadc_executor_ensure_link(ctx); /* netlink is open now: create the VLAN if absent */
+    (void)hadc_executor_ensure_mac(ctx->conf.interface, ctx->conf.master_mac);
     hadc_executor_monitor_start(ctx); /* drift self-heal: re-apply when managed
                                        * resources change underneath us */
     hadc_routing_init(ctx);
@@ -1622,6 +1628,8 @@ int main(int argc, char **argv)
     hadc_persist_save(ctx); /* while the OSPF LSDB is still alive: captures the
                              * self LSAs the next start restores during its grace */
     hadc_routing_shutdown(ctx);
+    hadc_executor_hooks_stop(); /* join the hook thread last: routing shutdown may
+                                 * still enqueue a final hook; in-flight finishes */
     if (hadc_cluster_graceful_active(ctx))
         hadc_info("graceful restart active: leaving cluster/VIP state applied on exit");
     else
