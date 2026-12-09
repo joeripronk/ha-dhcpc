@@ -38,6 +38,16 @@
 #define OSPF_LSA_NETWORK 2
 #define OSPF_LSA_SUMMARY 3
 #define OSPF_LSA_AS_EXTERNAL 5
+#define OSPF_LSA_OPAQUE_LINK 9 /* link-local opaque scope (RFC 2370) */
+
+/* Grace-LSA (RFC 3623): an opaque link-local LSA, Opaque Type 3, Opaque ID 0. */
+#define OSPF_OPAQUE_GRACE 3
+#define OSPF_GRACE_TLV_PERIOD 1
+#define OSPF_GRACE_TLV_REASON 2
+#define OSPF_GRACE_REASON_UNKNOWN 0
+#define OSPF_GRACE_REASON_SW_RESTART 1
+#define OSPF_GRACE_REASON_SW_UPGRADE 2
+#define OSPF_GRACE_MAX_S 1800
 
 #define OSPF_AREA_BACKBONE 0
 #define OSPF_LSA_REFRESH 1800
@@ -116,6 +126,8 @@ typedef struct {
     nbr_state_t state;
     time_t last_hello;
     time_t dead_at;
+    time_t helper_until; /* RFC 3623 helper mode: keep this neighbor's LSAs and
+                          * do not let its dead timer flush them until then */
     time_t adjacency_since;
     bool adjacency_warned;
     bool in_use;
@@ -271,6 +283,7 @@ static void ospf_drain_rx_locked(void);
 static void ospf_tick_locked(void);
 static void *ospf_thread_main(void *arg);
 static size_t flush_lsas_maxage_adv(uint32_t adv_net);
+static void send_grace_lsa(uint32_t grace_s, uint8_t reason);
 
 static void refresh_ifaces(const hadc_ctx_t *ctx)
 {
@@ -520,7 +533,15 @@ void hadc_ospf_shutdown(hadc_ctx_t *ctx)
      * LSDB must not move (the restart re-adopts it exactly). */
     int ad = ctx ? ctx->conf.ospf.announce_death : -1;
     bool announce = (ad == 1) || (ad < 0 && ctx && ctx->conf.n_members > 0);
-    if (g_ospf.enabled && g_ospf.fd >= 0 && announce && !hadc_cluster_graceful_active(ctx)) {
+    if (g_ospf.enabled && g_ospf.fd >= 0 && hadc_cluster_graceful_active(ctx)) {
+        /* Planned restart (RFC 3623): signal helpers instead of announcing
+         * death. They keep our LSAs and the routes derived from them for the
+         * grace period while we come back and re-sync. */
+        uint32_t grace = ctx->conf.ospf.grace_period_s > 0
+            ? (uint32_t)ctx->conf.ospf.grace_period_s : 120;
+        send_grace_lsa(grace, OSPF_GRACE_REASON_SW_UPGRADE);
+        usleep(200000); /* let the Grace-LSA leave the NIC */
+    } else if (g_ospf.enabled && g_ospf.fd >= 0 && announce) {
         size_t flushed = flush_lsas_maxage_adv(htonl(g_ospf.router_id));
         if (flushed) {
             hadc_info("ospf: announcing death, flushed %zu self LSA(s) with MaxAge", flushed);
@@ -751,6 +772,82 @@ static ospf_lsa_t *find_lsa(const ospf_lsa_hdr_t *h)
     return NULL;
 }
 
+/* ---- RFC 3623 graceful restart: helper side ---- */
+
+/* True when we are in helper mode for adv_rid and the grace period has not
+ * expired; its LSAs and the routes derived from them are protected. */
+static bool helper_holding(uint32_t adv_rid)
+{
+    time_t now = time(NULL);
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+        const ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (n->in_use && n->router_id == adv_rid && n->helper_until > now)
+            return true;
+    }
+    return false;
+}
+
+/* Enter helper mode for a restarting neighbor: hold its LSAs (and the routes
+ * derived from them) for grace_s instead of flushing them when its dead timer
+ * expires. Only a neighbor we are actually adjacent with is helped. */
+static void helper_start(uint32_t adv_rid, uint32_t grace_s)
+{
+    if (grace_s == 0)
+        return;
+    if (grace_s > OSPF_GRACE_MAX_S)
+        grace_s = OSPF_GRACE_MAX_S;
+    time_t now = time(NULL);
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (!n->in_use || n->router_id != adv_rid)
+            continue;
+        if (n->state < NSTATE_2WAY)
+            return; /* not adjacent: nothing to help with */
+        if (n->helper_until > now)
+            return; /* already helping */
+        n->helper_until = now + (time_t)grace_s;
+        char rid[INET_ADDRSTRLEN];
+        u32_to_rid(adv_rid, rid, sizeof(rid));
+        hadc_info("ospf: helper mode for restarting neighbor %s, holding its LSAs for %us",
+                  rid, grace_s);
+        return;
+    }
+}
+
+static void helper_stop(uint32_t adv_rid, const char *why)
+{
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (!n->in_use || n->router_id != adv_rid || !n->helper_until)
+            continue;
+        n->helper_until = 0;
+        char rid[INET_ADDRSTRLEN];
+        u32_to_rid(adv_rid, rid, sizeof(rid));
+        hadc_info("ospf: helper mode for %s ended (%s)", rid, why);
+    }
+}
+
+/* Parse the TLV portion of a received Grace-LSA body and start helping. */
+static void helper_grace_from_lsa(uint32_t adv_rid, const uint8_t *tlv, size_t len)
+{
+    uint32_t grace = 0;
+    size_t off = 0;
+    while (off + 4 <= len) {
+        uint16_t t = (uint16_t)((tlv[off] << 8) | tlv[off + 1]);
+        uint16_t l = (uint16_t)((tlv[off + 2] << 8) | tlv[off + 3]);
+        off += 4;
+        if (off + l > len)
+            break;
+        if (t == OSPF_GRACE_TLV_PERIOD && l == 4) {
+            uint32_t g;
+            memcpy(&g, tlv + off, 4);
+            grace = ntohl(g);
+        }
+        off += l;
+    }
+    helper_start(adv_rid, grace);
+}
+
 static void remove_lsa_at(size_t i)
 {
     free(g_ospf.lsdb[i].body);
@@ -769,6 +866,10 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
 
     bool is_self = (ntohl(h->adv_router) == g_ospf.router_id);
     bool maxage = (ntohs(h->age) == OSPF_LSA_MAXAGE);
+    bool grace_lsa = h->type == OSPF_LSA_OPAQUE_LINK &&
+                     len >= sizeof(*h) + 5 &&
+                     lsapkt[sizeof(*h)] == OSPF_OPAQUE_GRACE;
+    uint32_t adv_rid = ntohl(h->adv_router);
     ospf_lsa_t *old = find_lsa(h);
 
     /* If we receive a newer instance of our own LSA, advance seq on next originate */
@@ -788,11 +889,15 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
      * until the window ends, so no learned route is lost mid-restart. */
     if (maxage && hadc_cluster_graceful_active(g_ospf.ctx))
         return false;
+    /* RFC 3623 helper mode protects a restarting neighbor's LSAs from MaxAge
+     * withdrawals anywhere in the area; only the adjacency check is per node. */
+    if (maxage && helper_holding(adv_rid))
+        return false;
 
     if (old) {
         if (!lsa_more_recent(h, &old->hdr) && ntohl(h->seq) == ntohl(old->hdr.seq) &&
             h->checksum == old->hdr.checksum && ntohs(h->age) == ntohs(old->hdr.age))
-            return false; /* duplicate */
+            return false; /* duplicate: no re-flood, no re-processing */
         /* An older instance must never replace a newer one. MaxAge is the
          * newest instance for its sequence, so allow a same/newer-seq flush
          * whose age-only change makes lsa_more_recent() compare checksums. */
@@ -847,6 +952,12 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
     char rid[INET_ADDRSTRLEN]; u32_to_rid(ntohl(h->adv_router), rid, sizeof(rid));
     hadc_dbg("ospf: LSDB install type=%u id=%08x adv=%s seq=0x%08x", h->type,
              ntohl(h->id), rid, ntohl(h->seq));
+    /* RFC 3623: a Grace-LSA starts helper mode; any other fresh LSA from a
+     * neighbor we are helping means it has restarted and re-originated. */
+    if (grace_lsa)
+        helper_grace_from_lsa(adv_rid, lsapkt + sizeof(*h) + 4, body_len - 4);
+    else
+        helper_stop(adv_rid, "restarting neighbor re-originated its LSAs");
     return true;
 }
 
@@ -1178,6 +1289,74 @@ static size_t flush_lsas_maxage_adv(uint32_t adv_net)
         /* remove_lsa_at swaps the last entry into i; inspect it next. */
     }
     return flushed;
+}
+
+/* Build a Grace-LSA (RFC 3623) into out; returns its total wire length. */
+static size_t build_grace_lsa(uint8_t *out, size_t outsz, uint32_t grace_s, uint8_t reason)
+{
+    uint8_t body[4 + 8 + 5];
+    size_t bl = 0;
+    body[bl++] = OSPF_OPAQUE_GRACE; /* Opaque Type */
+    body[bl++] = 0;                 /* Opaque ID (24-bit) */
+    body[bl++] = 0;
+    body[bl++] = 0;
+    body[bl++] = 0; body[bl++] = OSPF_GRACE_TLV_PERIOD; /* Grace Period TLV */
+    body[bl++] = 0; body[bl++] = 4;
+    uint32_t g = htonl(grace_s);
+    memcpy(body + bl, &g, 4); bl += 4;
+    body[bl++] = 0; body[bl++] = OSPF_GRACE_TLV_REASON; /* Reason TLV */
+    body[bl++] = 0; body[bl++] = 1;
+    body[bl++] = reason;
+
+    size_t total = sizeof(ospf_lsa_hdr_t) + bl;
+    if (total > outsz)
+        return 0;
+    memset(out, 0, total);
+    ospf_lsa_hdr_t *lh = (ospf_lsa_hdr_t *)out;
+    lh->age = htons(0);
+    lh->options = 0x02;
+    lh->type = OSPF_LSA_OPAQUE_LINK;
+    lh->id = 0;
+    lh->adv_router = htonl(g_ospf.router_id);
+    lh->seq = htonl(g_ospf.lsa_seq++);
+    if (g_ospf.lsa_seq == 0x80000000u)
+        g_ospf.lsa_seq = OSPF_INITIAL_SEQ;
+    lh->length = htons((uint16_t)total);
+    memcpy(out + sizeof(*lh), body, bl);
+    lsa_checksum(out, total);
+    return total;
+}
+
+/* Send a Grace-LSA to every adjacent neighbor just before a planned restart. */
+static void send_grace_lsa(uint32_t grace_s, uint8_t reason)
+{
+    uint8_t lsa[sizeof(ospf_lsa_hdr_t) + 64];
+    size_t lsalen = build_grace_lsa(lsa, sizeof(lsa), grace_s, reason);
+    if (!lsalen)
+        return;
+    uint8_t pkt[OSPF_MTU];
+    memset(pkt, 0, sizeof(pkt));
+    ospf_hdr_t *h = (ospf_hdr_t *)pkt;
+    h->version = OSPF_VERSION;
+    h->type = OSPF_LSUPDATE;
+    h->router_id = htonl(g_ospf.router_id);
+    h->area_id = htonl(OSPF_AREA_BACKBONE);
+    uint32_t nl = htonl(1);
+    memcpy(pkt + sizeof(*h), &nl, 4);
+    memcpy(pkt + sizeof(*h) + 4, lsa, lsalen);
+    size_t plen = sizeof(*h) + 4 + lsalen;
+    h->length = htons((uint16_t)plen);
+    finalize_ospf_packet(pkt, plen, h);
+    size_t sent = 0;
+    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+        ospf_neighbor_t *n = &g_ospf.nbrs[i];
+        if (!n->in_use || n->state < NSTATE_2WAY)
+            continue;
+        send_to(n->ip, n->ifindex, pkt, plen);
+        sent++;
+    }
+    hadc_info("ospf: sent Grace-LSA (grace %us, reason %u) to %zu peer(s)",
+              grace_s, reason, sent);
 }
 
 /* Fast-convergence entry point (main-loop callers): flush every LSA originated
@@ -1903,6 +2082,15 @@ static void expire_neighbors(void)
         if (!n->in_use)
             continue;
         if (n->dead_at > 0 && now >= n->dead_at) {
+            /* RFC 3623 helper mode: the restarting neighbor is expected to be
+             * silent; keep its LSAs/routes and the neighbor entry alive until
+             * the grace period ends or it comes back. */
+            if (n->helper_until > now) {
+                n->dead_at = now + (time_t)(g_ospf.dead_interval ? g_ospf.dead_interval : 3);
+                continue;
+            }
+            if (n->helper_until)
+                n->helper_until = 0; /* grace expired: fall through and flush */
             char ridbuf[INET_ADDRSTRLEN], nbuf[INET_ADDRSTRLEN];
             u32_to_rid(n->router_id, ridbuf, sizeof(ridbuf));
             hadc_info("ospf: neighbor %s (%s) dead -> Down", ridbuf, hadc_ipv4_format(n->ip, nbuf, sizeof(nbuf)));
@@ -2827,9 +3015,10 @@ static json_t *ospf_status_locked(hadc_ctx_t *ctx)
                          n->state == NSTATE_EXCHANGE ? "exchange" :
                          n->state == NSTATE_LOADING ? "loading" : "full";
         if (n->state >= NSTATE_2WAY) nfullish++;
-        json_array_append_new(nbrs, json_pack("{s:s,s:s,s:s,s:i}", "router_id", rid,
+        json_array_append_new(nbrs, json_pack("{s:s,s:s,s:s,s:i,s:i}", "router_id", rid,
                                               "ip", ip, "state", sn,
-                                              "dead_in", (int)(n->dead_at > now ? n->dead_at - now : 0)));
+                                              "dead_in", (int)(n->dead_at > now ? n->dead_at - now : 0),
+                                              "helper_in", (int)(n->helper_until > now ? n->helper_until - now : 0)));
     }
     json_t *learned = json_array();
     int self_lsas = 0, other_lsas = 0;
