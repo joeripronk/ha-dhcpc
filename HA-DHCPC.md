@@ -162,6 +162,37 @@ Components:
   per-node secondary address** (`sync_address` in `ha-dhcpc.conf`). v1 runs
   unauthenticated/unencrypted on a trusted LAN; HMAC and mTLS are deferred to v2.
 
+### OSPF Graceful Restart (RFC 3623)
+
+A *planned* restart (upgrade/redeploy, not a crash) can keep in-flight traffic
+flowing across the ~3 s OSPF dead interval. Run `ctl graceful-restart enable`
+before restarting - the deploy scripts already do. With the cluster graceful
+window armed:
+
+- **Restarting router.** On shutdown, instead of flushing self-LSA MaxAge or
+  letting peers time it out, ha-dhcpc emits a **Grace-LSA** (opaque link-local
+  LSA type 9, Opaque type 3 / ID 0; Grace Period TLV + Reason TLV "software
+  upgrade"). Grace period = `ospf.grace_period_s` (default 120 s; a configured
+  `ospf.grace_period_s: 0` would fall back to 120 s). No MaxAge is announced.
+- **Helpers** (other routers receiving the Grace-LSA from an adjacent neighbor)
+  enter helper mode: its LSAs, and the routes derived from them, are kept; the
+  dead timer neither drops the adjacency nor flushes its LSAs; incoming MaxAge
+  for anything it originates is ignored. Kernel routes are preserved (routing
+  reconcile holds while graceful). Helper mode ends when the restarting router
+  re-originates its LSAs, when it restarts the adjacency, or when the grace
+  period expires. Grace period is clamped to `OSPF_GRACE_MAX_S` (1800 s).
+- On startup the restarting router re-adopts persisted self-LSAs, re-syncs its
+  LSDB from helpers, and re-originates; releasing `graceful-restart` (`disable`)
+  lets re-origination proceed. Its own kernel routes are left in place across
+  restart + reconverge.
+- Neighbor status reports `helper_in` seconds remaining.
+
+Scope: helper state is in-memory; it does not implement RFC 3623
+restarting-router LSDB consistency re-checking against saved pre-restart
+copies, sham-links, or secondary-address handling; it applies to planned
+restarts only. Tests: `tests/ospf-grace-netns-test.sh`,
+`tests/ospf-grace-forwarding-hold-netns-test.sh`.
+
 ## 4. Cluster protocol & roles
 
 - **Heartbeat** (default every 2 s, bidirectional): a compact binary frame sized
@@ -292,6 +323,9 @@ members:
   - { id: node-b, sync_address: 10.10.0.2, priority: 90 }
   - { id: node-c, sync_address: 10.10.0.3, priority: 80 }
 interface: eth0              # DHCP/data interface (MAC comes from master_mac)
+vlan:                        # optional: ha-dhcpc creates `interface` as this
+  parent: enp7s0             # 802.1Q VLAN when it is absent (no-op if present,
+  id: 300                    # e.g. OpenWrt). Lets netplan/networkd not manage it.
 cluster:
   port: 4227
   heartbeat_ms: 2000
@@ -308,6 +342,11 @@ cluster:
   addresses:                   # VIPs owned by the master, keyed by interface
     br-lan: [192.168.10.1/24]  # CIDR or dotted netmask (192.168.10.1/255.255.255.0)
     br-guest: [192.168.20.1/24]
+    vrrp:                      # object form adds per-interface provisioning:
+      addresses: [172.16.11.254/24]
+      vlan: { parent: untagged, id: 11 }  # create the interface if absent
+      mac: "00:11:22:33:44:55"            # set its MAC (master only)
+      disable_ipv6: false
 default_role: slave            # master = bootstrap election when no master is known
   dhcp:
     retention: forever          # forever | max_duration | until_carrier_loss | off

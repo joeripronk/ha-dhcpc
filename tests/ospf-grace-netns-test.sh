@@ -132,5 +132,30 @@ else
   fail "node2's VIP route was withdrawn during the restart"
 fi
 
+# Round 4: restart node2, recover, then close the cluster graceful window.
+PIDS=( "${PIDS[@]:0:1}" )   # drop node2's exited pid; keep node1
+start "$NS2" "$STATE/n2" "$STATE/n2-restart.log"
+sleep 12
+ip netns exec "$NS2" "$BIN" --conf "$STATE/n2/ha-dhcpc.conf" \
+    --local-conf "$STATE/n2/ha-dhcpc-local.conf" ctl graceful-restart disable >/dev/null 2>&1
+sleep 4
+
+S1c=$(status "$NS1" "$STATE/n1")
+if grep -q 'helper mode for 10.0.0.2 ended' "$STATE/n1.log"; then
+  pass "helper mode ended once node2 restarted and re-originated"
+else
+  fail "helper mode did not end after node2 restarted"
+fi
+if printf %s "$S1c" | grep -q '192.168.102.0'; then
+  pass "node2's VIP route intact after restart + reconverge"
+else
+  fail "node2's VIP route lost after restart + reconverge"
+fi
+if printf %s "$S1c" | grep -q '"neighbors_2way":[1-9]'; then
+  pass "adjacency restored after node2 restarted"
+else
+  fail "adjacency not restored after node2 restarted"
+fi
+
 printf 'result: %s passed, %s failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
