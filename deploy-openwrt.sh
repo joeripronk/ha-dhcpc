@@ -5,7 +5,7 @@
 #   apk-path         deploy this specific apk (implies --no-build)
 set -eu
 
-HOSTS="studeerkamer meterkast"   # cluster nodes; deploy order is derived from the detected master
+HOSTS="studeerkamer woonkamer meterkast"   # cluster nodes; deploy order is derived from the detected master
 DRY_RUN=0
 BUILD=1
 APK=
