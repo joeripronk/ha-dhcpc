@@ -325,17 +325,19 @@ static int decode_bin_heartbeat(const hadc_ctx_t *ctx, const uint8_t *p, size_t 
                                 hadc_msg_t *out)
 {
     size_t blen = hb_bitmap_len(ctx);
-    if (p[0] != 0 || (len != HADC_WIRE_HB_LEN && len != HADC_WIRE_HB_LEN + blen))
+    if (len < HADC_WIRE_HB_LEN || p[0] != 0)
         return -1;
     const char *id;
     memset(out, 0, sizeof(*out));
     out->type = HADC_MSG_HEARTBEAT;
+    /* An index outside our member table (or "none") leaves the id empty: the
+     * caller drops the datagram. Never guess an identity from a mismatched
+     * shared document. */
     id = member_id_by_index(ctx, p[1]);
-    if (!id)
-        return -1; /* sender is not in our shared copy: indices disagree */
-    snprintf(out->origin, sizeof(out->origin), "%s", id);
+    if (id && id[0])
+        snprintf(out->origin, sizeof(out->origin), "%s", id);
     id = member_id_by_index(ctx, p[2]);
-    if (id)
+    if (id && id[0])
         snprintf(out->master_id, sizeof(out->master_id), "%s", id);
     if (p[3] == HADC_WIRE_ROLE_MASTER)
         snprintf(out->role, sizeof(out->role), "master");
@@ -349,7 +351,11 @@ static int decode_bin_heartbeat(const hadc_ctx_t *ctx, const uint8_t *p, size_t 
         snprintf(out->role, sizeof(out->role), "unknown");
     out->lease_version = get_be(p + 4, 8);
     out->ts_ms = unwrap_ms((uint32_t)get_be(p + 12, 4));
-    if (len > HADC_WIRE_HB_LEN) {
+    /* The bitmap is index-based and its length follows the sender's member
+     * count, which a mixed-config sender may differ on. Decode our prefix only
+     * when the frame carried the whole bitmap we expect; a shorter one leaves
+     * the seen view explicitly unknown (quorum closure then fails closed). */
+    if (len > HADC_WIRE_HB_LEN && len - HADC_WIRE_HB_LEN >= blen) {
         out->seen_bits_known = true;
         for (size_t i = 0; i < blen * 8; i++)
             if ((p[HADC_WIRE_HB_LEN + i / 8] >> (i % 8)) & 1)
@@ -415,9 +421,21 @@ static int send_json(hadc_ctx_t *ctx, const struct sockaddr_in *to, json_t *msg)
 
 /* Fan out one identical message: serialize once, then only sendto() per
  * member. Avoids N json_pack/json_dumps/free cycles and N maintenance-lock
- * acquisitions from build_msg()/vip_neighs_json(). */
+ * acquisitions from build_msg()/vip_neighs_json().
+ *
+ * This also runs from the maintenance worker (graceful broadcast, gateway-MAC
+ * push), while reload swaps the transport fd and the member table under
+ * hb_lock. Snapshot both under the lock and send on a private dup, so a
+ * concurrent rebind/close cannot invalidate the fd mid-send (the hb thread
+ * uses the same dup trick). */
 static void send_json_all(hadc_ctx_t *ctx, json_t *msg, const char *what)
 {
+    struct sockaddr_in dst[HADC_MEMBERS_MAX];
+    char ids[HADC_MEMBERS_MAX][HADC_NODE_ID_MAX];
+    size_t ndst = 0;
+    int fd = -1;
+    int dup_errno = 0;
+
     if (!msg)
         return;
     char *txt = json_dumps(msg, JSON_PRESERVE_ORDER | JSON_COMPACT);
@@ -425,16 +443,32 @@ static void send_json_all(hadc_ctx_t *ctx, json_t *msg, const char *what)
     if (!txt)
         return;
     size_t len = strlen(txt);
-    for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        const hadc_member_t *m = &ctx->conf.members[i];
-        if (!strcmp(m->id, ctx->conf.self))
-            continue;
-        struct sockaddr_in to = { .sin_family = AF_INET,
-                                  .sin_port = htons(ctx->conf.cluster.port),
-                                  .sin_addr = m->sync_address };
-        if (sendto(ctx->udp_fd, txt, len, 0, (const struct sockaddr *)&to, sizeof(to)) < 0)
-            hadc_warn("cluster: %s send to %s failed", what, m->id);
+    HB_LOCK(ctx);
+    if (ctx->udp_fd >= 0) {
+        fd = fcntl(ctx->udp_fd, F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) {
+            dup_errno = errno;
+        } else {
+            uint16_t port = htons(ctx->conf.cluster.port);
+            for (size_t i = 0; i < ctx->conf.n_members && ndst < HADC_MEMBERS_MAX; i++) {
+                const hadc_member_t *m = &ctx->conf.members[i];
+                if (!strcmp(m->id, ctx->conf.self))
+                    continue;
+                dst[ndst] = (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = port,
+                                                  .sin_addr = m->sync_address };
+                snprintf(ids[ndst], sizeof(ids[ndst]), "%s", m->id);
+                ndst++;
+            }
+        }
     }
+    HB_UNLOCK(ctx);
+    if (dup_errno)
+        hadc_warn("cluster: %s: cannot duplicate transport fd: %s", what, strerror(dup_errno));
+    for (size_t i = 0; i < ndst; i++)
+        if (sendto(fd, txt, len, 0, (const struct sockaddr *)&dst[i], sizeof(dst[i])) < 0)
+            hadc_warn("cluster: %s send to %s failed", what, ids[i]);
+    if (fd >= 0)
+        close(fd);
     free(txt);
 }
 
@@ -499,6 +533,18 @@ static void send_heartbeats_now(hadc_ctx_t *ctx)
  * (send gap past heartbeat_ms + gap_ms, both re-read every tick) is handed to the
  * main loop via the self-pipe, which performs the demote. A lone-master/standalone
  * node has nobody to hand to, so it runs no cadence here. */
+/* Monotonic absolute deadline for the heartbeat nap. */
+static void hb_deadline_after_ms(struct timespec *ts, uint32_t ms)
+{
+    clock_gettime(CLOCK_MONOTONIC, ts);
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec++;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
 static void *hb_thread_main(void *arg)
 {
     hadc_ctx_t *ctx = arg;
@@ -519,13 +565,24 @@ static void *hb_thread_main(void *arg)
             int udp_fd;
         } snap;
 
-        /* sleep first, on the current cadence (re-read every tick) */
+        /* Sleep first, on the current cadence (re-read every tick). The nap is
+         * a condvar wait so hb_notify() (cadence change after reload) and
+         * hb_stop() take effect immediately instead of one nap late. */
         HB_LOCK(ctx);
-        uint32_t nap_ms = ctx->conf.cluster.heartbeat_ms ? ctx->conf.cluster.heartbeat_ms : 1000;
+        if (ctx->hb_thread_stop) {
+            HB_UNLOCK(ctx);
+            break;
+        }
+        {
+            uint32_t nap_ms = ctx->conf.cluster.heartbeat_ms ? ctx->conf.cluster.heartbeat_ms : 1000;
+            struct timespec deadline;
+            hb_deadline_after_ms(&deadline, nap_ms);
+            pthread_cond_timedwait(&ctx->hb_cond, &ctx->hb_lock, &deadline);
+        }
+        bool stop = ctx->hb_thread_stop;
         HB_UNLOCK(ctx);
-        struct timespec nap = { .tv_sec = nap_ms / 1000,
-                                .tv_nsec = (long)(nap_ms % 1000) * 1000000 };
-        clock_nanosleep(CLOCK_MONOTONIC, 0, &nap, NULL);
+        if (stop)
+            break;
 
         HB_LOCK(ctx);
         snap.role = role_wire_for(ctx);
@@ -633,6 +690,8 @@ void hadc_cluster_selfpipe_ready(hadc_ctx_t *ctx)
 
 int hadc_cluster_hb_start(hadc_ctx_t *ctx)
 {
+    if (ctx->hb_thread_started)
+        return 0; /* already running (reload calls this again) */
     if (ctx->conf.n_members == 0)
         return 0; /* standalone: no cadence */
     if (ctx->conf.cluster.heartbeat_ms == 0)
@@ -645,13 +704,75 @@ int hadc_cluster_hb_start(hadc_ctx_t *ctx)
     return 0;
 }
 
+/* Re-read a changed cadence (or apply a conf change) without waiting out the
+ * current nap. */
+void hadc_cluster_hb_notify(hadc_ctx_t *ctx)
+{
+    if (!ctx->hb_thread_started)
+        return;
+    HB_LOCK(ctx);
+    pthread_cond_broadcast(&ctx->hb_cond);
+    HB_UNLOCK(ctx);
+}
 
-static const hadc_member_t *member_by_id(hadc_ctx_t *ctx, const char *id)
+/* Join the heartbeat thread at shutdown: it reads ctx (the main stack frame)
+ * and must be gone before cleanup or return from main. */
+void hadc_cluster_hb_stop(hadc_ctx_t *ctx)
+{
+    if (!ctx->hb_thread_started)
+        return;
+    HB_LOCK(ctx);
+    ctx->hb_thread_stop = true;
+    pthread_cond_broadcast(&ctx->hb_cond);
+    HB_UNLOCK(ctx);
+    pthread_join(ctx->hb_thread, NULL);
+    ctx->hb_thread_started = false;
+}
+
+
+static const hadc_member_t *member_by_id(const hadc_ctx_t *ctx, const char *id)
 {
     for (size_t i = 0; i < ctx->conf.n_members; i++)
         if (!strcmp(ctx->conf.members[i].id, id))
             return &ctx->conf.members[i];
     return NULL;
+}
+
+/* Validate a datagram's claimed sender: it must name a configured member and,
+ * when that member has a sync address, come from it. The transport is
+ * unauthenticated (v1, trusted LAN), but a source that does not even match the
+ * claimed member is a spoof, or a stale/mismatched shared document; acting on
+ * it could attribute a role claim to the wrong node. */
+static bool sender_is_valid(const hadc_ctx_t *ctx, const hadc_msg_t *msg,
+                            const struct sockaddr_in *from, const char *what)
+{
+    static uint64_t last_warn_ms;
+    const hadc_member_t *m = msg->origin[0] ? member_by_id(ctx, msg->origin) : NULL;
+    uint64_t now = (uint64_t)hadc_now_ms();
+    char abuf[INET_ADDRSTRLEN];
+
+    if (!m) {
+        if (now - last_warn_ms >= 5000) {
+            last_warn_ms = now;
+            hadc_warn("cluster: ignoring %s from unknown sender '%s' (%s:%d): "
+                      "shared configs disagree?", what, msg->origin,
+                      hadc_ipv4_format(from->sin_addr, abuf, sizeof(abuf)),
+                      ntohs(from->sin_port));
+        }
+        return false;
+    }
+    if (m->sync_address.s_addr != 0 && m->sync_address.s_addr != from->sin_addr.s_addr) {
+        if (now - last_warn_ms >= 5000) {
+            char mbuf[INET_ADDRSTRLEN];
+            last_warn_ms = now;
+            hadc_warn("cluster: ignoring %s from %s: source %s does not match its "
+                      "sync address %s", what, msg->origin,
+                      hadc_ipv4_format(from->sin_addr, abuf, sizeof(abuf)),
+                      hadc_ipv4_format(m->sync_address, mbuf, sizeof(mbuf)));
+        }
+        return false;
+    }
+    return true;
 }
 
 static hadc_peer_t *peer_entry(hadc_ctx_t *ctx, const char *id)
@@ -751,26 +872,60 @@ static void parse_vip_neighs(json_t *vn, hadc_ctx_t *ctx)
     }
 }
 
-static json_t *build_msg(hadc_ctx_t *ctx, const char *type, int with_lease)
+/* Snapshot of the hb_lock-protected fields a JSON message carries. Messages
+ * are also built from the maintenance worker, so every shared field is copied
+ * under the lock instead of being read from ctx directly. */
+typedef struct {
+    hadc_lease_t lease;
+    char self[HADC_NODE_ID_MAX];
+    char master_id[HADC_NODE_ID_MAX];
+    char conf_sha256[HADC_CONF_SHA_HEX];
+    hadc_role_t role;
+    uint64_t graceful_restart_until_ms;
+} hadc_msg_state_t;
+
+static void msg_state_snapshot(hadc_ctx_t *ctx, const hadc_lease_t *lease_override,
+                               hadc_msg_state_t *out)
 {
-    json_t *m = json_pack("{s:s, s:s, s:s, s:I, s:s?}", "type", type, "origin", ctx->conf.self,
-                           "master_id", ctx->conf.designated_master, "lease_version",
-                           (json_int_t)ctx->lease.version, "role", hadc_role_name(ctx->role));
+    HB_LOCK(ctx);
+    out->lease = lease_override ? *lease_override : ctx->lease;
+    snprintf(out->self, sizeof(out->self), "%s", ctx->conf.self);
+    snprintf(out->master_id, sizeof(out->master_id), "%s", ctx->conf.designated_master);
+    snprintf(out->conf_sha256, sizeof(out->conf_sha256), "%s", ctx->conf.sha256);
+    out->role = ctx->role;
+    out->graceful_restart_until_ms = ctx->graceful_restart_until_ms;
+    HB_UNLOCK(ctx);
+}
+
+static json_t *build_msg_snap(hadc_ctx_t *ctx, const char *type, int with_lease,
+                              const hadc_msg_state_t *s)
+{
+    json_t *m = json_pack("{s:s, s:s, s:s, s:I, s:s?}", "type", type, "origin", s->self,
+                           "master_id", s->master_id, "lease_version",
+                           (json_int_t)s->lease.version, "role", hadc_role_name(s->role));
     if (!m)
         return NULL;
     if (with_lease) {
-        json_t *lj = hadc_lease_to_json(&ctx->lease);
+        json_t *lj = hadc_lease_to_json(&s->lease);
         if (lj)
             json_object_set_new(m, "lease", lj);
     }
     /* every message carries our shared-document digest so a member can spot a
      * stale copy (plan §6) */
-    json_object_set_new(m, "conf_sha256", json_string(ctx->conf.sha256));
+    json_object_set_new(m, "conf_sha256", json_string(s->conf_sha256));
     json_object_set_new(m, "ts_ms", json_integer((json_int_t)hadc_realtime_ms()));
     json_object_set_new(m, "graceful_restart_until_ms",
-                        json_integer((json_int_t)ctx->graceful_restart_until_ms));
+                        json_integer((json_int_t)s->graceful_restart_until_ms));
     json_object_set_new(m, "vip_neighbors", vip_neighs_json(ctx));
     return m;
+}
+
+static json_t *build_msg(hadc_ctx_t *ctx, const char *type, int with_lease)
+{
+    hadc_msg_state_t s;
+
+    msg_state_snapshot(ctx, NULL, &s);
+    return build_msg_snap(ctx, type, with_lease, &s);
 }
 
 static void load_msg_fields(hadc_ctx_t *ctx, json_t *m, hadc_msg_t *out)
@@ -794,7 +949,11 @@ static void load_msg_fields(hadc_ctx_t *ctx, json_t *m, hadc_msg_t *out)
         snprintf(out->new_master, sizeof(out->new_master), "%s", s);
     if ((s = json_string_value(json_object_get(m, "conf_sha256"))))
         snprintf(out->conf_sha256, sizeof(out->conf_sha256), "%s", s);
-    out->conf_text = json_string_value(json_object_get(m, "conf_text"));
+    v = json_object_get(m, "conf_text");
+    if (json_is_string(v)) {
+        out->conf_text = json_string_value(v);
+        out->conf_text_len = json_string_length(v); /* may contain NUL: keep the length */
+    }
     v = json_object_get(m, "ts_ms");
     if (v && json_is_integer(v))
         out->ts_ms = (uint64_t)json_integer_value(v);
@@ -861,8 +1020,26 @@ static int send_conf_sync(hadc_ctx_t *ctx, const hadc_member_t *to)
         free(bytes);
         return -1;
     }
-    json_object_set_new(m, "conf_text", json_string(bytes));
+    /* The document travels as a JSON string: reject what cannot round-trip
+     * (a NUL byte truncates at the receiver's strlen, invalid UTF-8 makes
+     * json_string fail) instead of pushing a document the digest check will
+     * always reject. */
+    if (memchr(bytes, '\0', len) != NULL) {
+        hadc_warn("conf: %s contains NUL bytes; cannot sync it as a JSON document",
+                  ctx->conf.base_path);
+        json_decref(m);
+        free(bytes);
+        return -1;
+    }
+    json_t *jt = json_stringn(bytes, len);
     free(bytes);
+    if (!jt) {
+        hadc_warn("conf: %s is not valid UTF-8; cannot sync it as a JSON document",
+                  ctx->conf.base_path);
+        json_decref(m);
+        return -1;
+    }
+    json_object_set_new(m, "conf_text", jt);
     if (send_to_member(ctx, to, m) != 0)
         return -1;
     hadc_info("conf: conf_sync (%s) sent to %s", sha, to->id);
@@ -894,7 +1071,11 @@ static void conf_accept(hadc_ctx_t *ctx, const hadc_msg_t *msg)
         hadc_warn("conf: conf_sync from %s carried no document; ignored", msg->origin);
         return;
     }
-    hadc_config_sha256_bytes(msg->conf_text, strlen(msg->conf_text), sha);
+    if (memchr(msg->conf_text, '\0', msg->conf_text_len) != NULL) {
+        hadc_warn("conf: document from %s contains NUL bytes; not written", msg->origin);
+        return;
+    }
+    hadc_config_sha256_bytes(msg->conf_text, msg->conf_text_len, sha);
     if (!msg->conf_sha256[0] || strcmp(sha, msg->conf_sha256) != 0) {
         hadc_warn("conf: document from %s digests to %s, not the claimed %s; not written",
                   msg->origin, sha, msg->conf_sha256);
@@ -1050,6 +1231,19 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
             return;
         }
         load_msg_fields(ctx, m, &msg);
+    }
+    if (!msg.type) {
+        char abuf[INET_ADDRSTRLEN];
+        hadc_warn("sync: datagram from %s:%d carries no message type (ignored)",
+                  hadc_ipv4_format(from.sin_addr, abuf, sizeof(abuf)), ntohs(from.sin_port));
+        if (m)
+            json_decref(m);
+        return;
+    }
+    if (!sender_is_valid(ctx, &msg, &from, msg.type)) {
+        if (m)
+            json_decref(m);
+        return;
     }
     int first_seen = peer_entry(ctx, msg.origin) == NULL;
     peer_touch(ctx, msg.origin); /* creates the peer on the first message */
@@ -1547,14 +1741,16 @@ static void failover_check(hadc_ctx_t *ctx)
     if (!ctx->conf.designated_master[0])
         return;
     /* A self designation on a slave is a leftover from a persisted master role
-     * that was normalized to slave at startup. Do not treat it as a live master:
-     * that would disable failover (and the follow path) forever. */
+     * that was normalized to slave at startup. Do not treat it as a live master
+     * (that would disable failover and the follow path forever): it is handled
+     * as an unseen master below, exactly like a master that never answered. */
+    bool designated_self = !strcmp(ctx->conf.designated_master, ctx->conf.self);
     if (deadline == 0)
         deadline = 6000;
     if (now < g_no_elect_until_ms)
         return;
 
-    hadc_peer_t *mp = peer_entry(ctx, ctx->conf.designated_master);
+    hadc_peer_t *mp = designated_self ? NULL : peer_entry(ctx, ctx->conf.designated_master);
     bool master_dead;
     if (mp && mp->last_seen_ms != 0)
         master_dead = now - mp->last_seen_ms > deadline;
@@ -1627,14 +1823,27 @@ static void log_refusal_once(hadc_log_level_t level, const char *msg)
     hadc_log(level, "%s", msg);
 }
 
+/* Preemption resend interval: the handover request is one datagram on an
+ * unreliable transport, so it is retried while the incumbent still asserts
+ * master. */
+#define HADC_PREEMPT_REQUEST_MS 1000
+
 /* Preemption (cluster.preempt, plan §4): when enabled, the cluster converges
  * on the highest-priority live member: a live slave that outranks the current
- * master promotes itself. Only acts when the current master is alive and
- * asserting itself (the dead-master path is failover_check's job); the
- * ordering is a total order, so this cannot ping-pong. */
+ * master takes the role over. Only acts when the current master is alive
+ * (the dead-master path is failover_check's job); the ordering is a total
+ * order, so this cannot ping-pong.
+ *
+ * While the incumbent still asserts master we ask it to hand over via
+ * ctl_promote (the same path ctl promote uses) instead of promoting locally:
+ * hadc_cluster_promote refuses while a live peer reports role=master, and the
+ * incumbent's role_change then drives the seamless-takeover handshake back to
+ * us. If the incumbent already stepped down but its role_change was lost, we
+ * complete the preemption locally once it is confirmed slave. */
 static void preempt_check(hadc_ctx_t *ctx)
 {
-    const hadc_member_t *self = NULL, *cur;
+    const hadc_member_t *self, *cur;
+    static uint64_t last_request_ms;
 
     if (hadc_cluster_graceful_active(ctx))
         return;
@@ -1650,15 +1859,13 @@ static void preempt_check(hadc_ctx_t *ctx)
     if (!cur)
         return;
     const hadc_peer_t *p = peer_entry(ctx, ctx->conf.designated_master);
-    if (!p || !p->alive || strcmp(p->master_view, cur->id) || !(strcmp(p->role_view, "master")==0 || strcmp(p->role_view, "promoting")==0))
-        return; /* not alive-and-asserting: the election's job */
-    for (size_t i = 0; i < ctx->conf.n_members; i++)
-        if (!strcmp(ctx->conf.members[i].id, ctx->conf.self))
-            self = &ctx->conf.members[i];
+    if (!p || !p->alive)
+        return; /* not alive: the election's job */
+    self = member_by_id(ctx, ctx->conf.self);
     if (!self || !beats(self, cur->id, cur->priority))
         return;
-    /* Preemption demotes the current master via role propagation, but only
-     * attempt it once every other live peer is already a confirmed slave. */
+
+    /* Every other live peer must have settled as slave before we move. */
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         const hadc_peer_t *pp = &ctx->peers[i];
         if (!strcmp(ctx->conf.members[i].id, ctx->conf.self) ||
@@ -1667,11 +1874,30 @@ static void preempt_check(hadc_ctx_t *ctx)
         if (pp->alive && strcmp(pp->role_view, "slave") != 0)
             return;
     }
-    char m[256];
-    snprintf(m, sizeof(m), "cluster: preempt: promoting self (priority %d outranks live master %s (%d))",
-             self->priority, cur->id, cur->priority);
-    log_refusal_once(HADC_LOG_INFO, m);
-    hadc_cluster_promote(ctx, ctx->conf.self);
+
+    bool asserting = !strcmp(p->master_view, cur->id) &&
+        (!strcmp(p->role_view, "master") || !strcmp(p->role_view, "promoting"));
+    if (asserting) {
+        uint64_t now = (uint64_t)hadc_now_ms();
+        if (last_request_ms && now - last_request_ms < HADC_PREEMPT_REQUEST_MS)
+            return;
+        last_request_ms = now; /* rate-limit retries, including failed sends */
+        json_t *msg = json_pack("{s:s, s:s, s:s, s:I, s:s}", "type", HADC_MSG_CTL_PROMOTE,
+                                "origin", ctx->conf.self, "master_id", cur->id,
+                                "lease_version", (json_int_t)ctx->lease.version,
+                                "new_master", ctx->conf.self);
+        if (send_to_member(ctx, cur, msg) == 0)
+            hadc_info("cluster: preempt: requested handover from live master %s "
+                      "(priority %d outranks %d)", cur->id, self->priority, cur->priority);
+        return;
+    }
+    if (!strcmp(p->role_view, "slave")) {
+        char m[256];
+        snprintf(m, sizeof(m), "cluster: preempt: promoting self (priority %d outranks live master %s (%d))",
+                 self->priority, cur->id, cur->priority);
+        log_refusal_once(HADC_LOG_INFO, m);
+        hadc_cluster_promote(ctx, ctx->conf.self);
+    }
 }
 
 /* Slow-cadence gateway-MAC refresh (master): netlink observe can be costly, so
@@ -2131,13 +2357,19 @@ int hadc_cluster_send_takeover_prep(hadc_ctx_t *ctx)
 
 int hadc_cluster_push_state(hadc_ctx_t *ctx, const hadc_lease_t *lease)
 {
-    if (ctx->udp_fd < 0 || (!hadc_role_claims_master(ctx->role)))
+    hadc_msg_state_t s;
+
+    /* The maintenance worker calls this too (gateway-MAC refresh): snapshot
+     * every shared field under hb_lock instead of reading ctx directly, and
+     * build the message from that snapshot. */
+    msg_state_snapshot(ctx, lease, &s);
+    if (!hadc_role_claims_master(s.role))
         return 0;
     /* Lease timers are absolute UTC anchors; push the full lease state. Build
      * and serialize once for all members (the message has no per-peer fields). */
-    json_t *msg = build_msg(ctx, HADC_MSG_STATE_PUSH, 1);
+    json_t *msg = build_msg_snap(ctx, HADC_MSG_STATE_PUSH, 1, &s);
     send_json_all(ctx, msg, "state_push"); /* takes ownership of msg */
-    hadc_dbg("sync: state_push v%llu sent to peers", (unsigned long long)lease->version);
+    hadc_dbg("sync: state_push v%llu sent to peers", (unsigned long long)s.lease.version);
     return 0;
 }
 
@@ -2241,6 +2473,8 @@ static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
             json_decref(m);
         if (strcmp(mtype, HADC_MSG_HEARTBEAT) || !msg.ts_ms ||
             !strcmp(msg.origin, ctx->conf.self))
+            continue;
+        if (!sender_is_valid(ctx, &msg, &from, "heartbeat"))
             continue;
         if ((int64_t)msg.ts_ms < HADC_TIMESYNC_MIN_MS) {
             hadc_dbg("timesync: %s clock (%llu ms) predates the sanity floor, vote "

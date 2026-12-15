@@ -279,5 +279,12 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
                   why);
 
     hadc_persist_save(ctx);
+    /* A standalone node can become a cluster member (or a zeroed heartbeat
+     * cadence can be enabled) through this reload: hb_start only ran at process
+     * start, so start it lazily here; hb_notify makes a running thread re-read
+     * the new cadence without waiting out its current nap. */
+    if (hadc_cluster_hb_start(ctx) != 0)
+        hadc_warn("reload(%s): heartbeat thread start failed", why);
+    hadc_cluster_hb_notify(ctx);
     return 0;
 }

@@ -106,8 +106,10 @@ struct hadc_ctx {
     size_t vip_neighs_cap;
     uint64_t vip_neigh_last_resync_ms;
     pthread_mutex_t hb_lock;
+    pthread_cond_t hb_cond;   /* wakes the hb thread on a cadence change or stop */
     pthread_t hb_thread;
     bool hb_thread_started;
+    bool hb_thread_stop;
     int hb_selfpipe[2]; /* [0] read by main loop, [1] written by thread */
 
     struct hadc_conntrack *conntrack;

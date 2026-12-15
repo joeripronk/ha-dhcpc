@@ -58,6 +58,7 @@ typedef struct {
      * binary heartbeat has no room for it). */
     char conf_sha256[HADC_CONF_SHA_HEX];
     const char *conf_text;               /* conf_sync only; borrowed, not owned */
+    size_t conf_text_len;                /* byte length of conf_text (may contain NUL) */
     uint64_t ts_ms;                      /* sender's CLOCK_REALTIME ms at send time */
     char role[16];                       /* sender's own role: master|slave|unknown */
     uint64_t graceful_restart_until_ms;  /* global no-master-switch deadline (realtime ms) */
@@ -155,10 +156,14 @@ int hadc_cluster_promote(hadc_ctx_t *ctx, const char *new_master_id);
 int hadc_cluster_demote(hadc_ctx_t *ctx);
 
 /* Heartbeat send cadence + self-monitor watchdog run on a dedicated thread (see
- * cluster.c). hb_start spawns it once transport is up; selfpipe_ready drains the
- * thread->main-loop wakeup and performs the requested demote on the main loop
- * (the thread never mutates shared state). */
+ * cluster.c). hb_start spawns it once transport is up (idempotent; reload calls
+ * it again when a standalone node becomes a member); hb_notify makes it re-read
+ * a changed cadence immediately; hb_stop joins it at shutdown. selfpipe_ready
+ * drains the thread->main-loop wakeup and performs the requested demote on the
+ * main loop (the thread never mutates shared state). */
 int hadc_cluster_hb_start(hadc_ctx_t *ctx);
+void hadc_cluster_hb_notify(hadc_ctx_t *ctx);
+void hadc_cluster_hb_stop(hadc_ctx_t *ctx);
 void hadc_cluster_selfpipe_ready(hadc_ctx_t *ctx);
 void hadc_cluster_lock(void);   /* guards the fields the heartbeat thread touches */
 void hadc_cluster_unlock(void);

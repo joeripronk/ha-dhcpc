@@ -229,9 +229,12 @@ restarts only. Tests: `tests/ospf-grace-netns-test.sh`,
   instead), and every election announces its winner cluster-wide via the normal
   role-change propagation path. With preemption on, the cluster converges on the
   highest-priority live member: a live slave that outranks the current master
-  promotes itself, so a returning best master takes the role back. With it off,
-  members are only elected when no live master is present — the incumbent is
-  never preempted.
+  requests a handover (the same path as `ctl promote`), the incumbent demotes to
+  the requester, and the requester takes the role over - so a returning best
+  master takes the role back. If the incumbent's handover notice is lost, the
+  requester completes the promotion once the incumbent is confirmed slave. With
+  preemption off, members are only elected when no live master is present - the
+  incumbent is never preempted.
 - **The new master's duty is renew-only:** it already has the master MAC and the
   applied config; it resumes at RENEW/REBIND timers against the pinned server-id on
   the synced lease — no DISCOVER, no config churn — adds the cluster addresses and

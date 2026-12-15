@@ -349,10 +349,16 @@ static int cache_gw_mac(hadc_ctx_t *ctx)
         return 0;
     if (hadc_executor_observe_gw_mac(ctx, mac) != 0)
         return 0;
-    if (ctx->lease.gw_mac_valid && hadc_mac_equal(ctx->lease.gw_mac, mac))
+    /* The maintenance worker snapshots ctx->lease under hb_lock: mutate the
+     * cached lladdr under the same lock. */
+    hadc_cluster_lock();
+    if (ctx->lease.gw_mac_valid && hadc_mac_equal(ctx->lease.gw_mac, mac)) {
+        hadc_cluster_unlock();
         return 0;
+    }
     memcpy(ctx->lease.gw_mac, mac, sizeof(mac));
     ctx->lease.gw_mac_valid = true;
+    hadc_cluster_unlock();
     {
         char gwbuf[INET_ADDRSTRLEN];
         hadc_info("lease: gateway %s lladdr %02x:%02x:%02x:%02x:%02x:%02x cached in "
@@ -1421,7 +1427,19 @@ int main(int argc, char **argv)
         hadc_err("pthread_mutex_init: %s", strerror(errno));
         return 1;
     }
-    if (ctx->conf.n_members != 0 && pipe2(ctx->hb_selfpipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+    {
+        pthread_condattr_t cattr;
+        if (pthread_condattr_init(&cattr) != 0 ||
+            pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) != 0 ||
+            pthread_cond_init(&ctx->hb_cond, &cattr) != 0) {
+            hadc_err("pthread_cond_init: %s", strerror(errno));
+            return 1;
+        }
+        pthread_condattr_destroy(&cattr);
+    }
+    /* Always create the self-pipe: the heartbeat thread may only be started
+     * later by a reload that turns a standalone node into a member. */
+    if (pipe2(ctx->hb_selfpipe, O_NONBLOCK | O_CLOEXEC) != 0) {
         hadc_err("pipe2: %s", strerror(errno));
         return 1;
     }
@@ -1564,8 +1582,8 @@ int main(int argc, char **argv)
                   "(priority %d), ctl promote/demote still override)",
                   ctx->conf.cluster.heartbeat_ms, (unsigned)ctx->conf.cluster.port,
                   ctx->conf.priority);
+    hadc_loop_add(ctx, ctx->hb_selfpipe[0], hb_selfpipe_ready, 0);
     if (ctx->conf.n_members != 0) {
-        hadc_loop_add(ctx, ctx->hb_selfpipe[0], hb_selfpipe_ready, 0);
         if (hadc_cluster_hb_start(ctx) != 0)
             hadc_err("heartbeat thread: pthread_create failed (watchdog disabled)");
     }
@@ -1619,6 +1637,7 @@ int main(int argc, char **argv)
         hadc_ctl_step(ctx);
         hadc_dhcpcore_step(ctx);
     }
+    hadc_cluster_hb_stop(ctx); /* join the hb thread before cleanup/return */
     hadc_conntrack_shutdown(ctx);
     hadc_filesync_shutdown();
     hadc_notify_stop(ctx);

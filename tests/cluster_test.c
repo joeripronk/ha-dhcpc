@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -76,6 +77,13 @@ static void setup(hadc_ctx_t *ctx)
     ctx->udp_fd = -1; /* transport closed: sends are guarded no-ops */
     if (pthread_mutex_init(&ctx->hb_lock, NULL) != 0)
         return;
+    {
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_init(&ctx->hb_cond, &ca);
+        pthread_condattr_destroy(&ca);
+    }
     if (pipe2(ctx->hb_selfpipe, O_NONBLOCK | O_CLOEXEC) != 0)
         return;
     hadc_cluster_set_role_hook(role_hook, ctx);
@@ -195,6 +203,71 @@ int main(void)
     if (hook_count != 1 || hook_new != HADC_ROLE_MASTER)
         return fail("slave with designated_master=self did not fail over");
 
+    /* Preemption: a higher-priority slave must ask the live master to hand
+     * over rather than promote itself (hadc_cluster_promote refuses while a
+     * live peer still reports role=master); once the incumbent reports slave,
+     * the preemption completes locally. */
+    hook_count = 0;
+    setup(&ctx);
+    ctx.role = HADC_ROLE_SLAVE;
+    ctx.conf.cluster.preempt = true;
+    snprintf(ctx.conf.designated_master, sizeof(ctx.conf.designated_master), "B");
+    ctx.peers[1].alive = true;
+    ctx.peers[1].last_seen_ms = now_ms();
+    snprintf(ctx.peers[1].master_view, sizeof(ctx.peers[1].master_view), "B");
+    snprintf(ctx.peers[1].role_view, sizeof(ctx.peers[1].role_view), "master");
+    int prx = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in paddr = { .sin_family = AF_INET,
+                                 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (prx < 0 || bind(prx, (struct sockaddr *)&paddr, sizeof(paddr)) != 0)
+        return fail("preempt test: cannot bind loopback socket");
+    socklen_t plen = sizeof(paddr);
+    (void)getsockname(prx, (struct sockaddr *)&paddr, &plen);
+    ctx.conf.cluster.port = ntohs(paddr.sin_port);
+    inet_pton(AF_INET, "127.0.0.1", &ctx.conf.members[1].sync_address);
+    ctx.udp_fd = prx;
+    hadc_cluster_heartbeat(&ctx);
+    if (hook_count != 0)
+        return fail("preempt promoted itself over a live master");
+    {
+        char rbuf[512];
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+        setsockopt(prx, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ssize_t rn = recv(prx, rbuf, sizeof(rbuf) - 1, 0);
+        if (rn <= 0)
+            return fail("preempt did not send a handover request");
+        rbuf[rn] = '\0';
+        if (!strstr(rbuf, "\"type\":\"ctl_promote\"") ||
+            !strstr(rbuf, "\"new_master\":\"A\""))
+            return fail("preempt handover request malformed");
+    }
+    snprintf(ctx.peers[1].role_view, sizeof(ctx.peers[1].role_view), "slave");
+    hadc_cluster_heartbeat(&ctx);
+    if (hook_count != 1 || hook_new != HADC_ROLE_MASTER)
+        return fail("preempt did not complete after the incumbent demoted");
+    close(ctx.udp_fd);
+    ctx.udp_fd = -1;
+
+    /* Heartbeat thread lifecycle: started lazily (reload), idempotent, and
+     * joined on stop so it cannot outlive the context. */
+    setup(&ctx);
+    inet_pton(AF_INET, "127.0.0.1", &ctx.conf.members[1].sync_address);
+    ctx.conf.cluster.port = 9;
+    ctx.udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ctx.udp_fd < 0)
+        return fail("hb test: cannot create socket");
+    if (hadc_cluster_hb_start(&ctx) != 0 || !ctx.hb_thread_started)
+        return fail("heartbeat thread did not start");
+    if (hadc_cluster_hb_start(&ctx) != 0 || !ctx.hb_thread_started)
+        return fail("heartbeat start is not idempotent");
+    hadc_cluster_hb_notify(&ctx);
+    usleep(30000);
+    hadc_cluster_hb_stop(&ctx);
+    if (ctx.hb_thread_started)
+        return fail("heartbeat thread not stopped");
+    close(ctx.udp_fd);
+    ctx.udp_fd = -1;
+
     /* Startup gate during a graceful restart: the persisted master role must not
      * resume a second master when a live peer that outranks us asserted itself
      * during the window. Startup runs before the dataplane exists, so the gate
@@ -217,6 +290,10 @@ int main(void)
     ctx.udp_fd = rx;
     {
         int tx = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in src = { .sin_family = AF_INET,
+                                   .sin_addr.s_addr = htonl(0x7f000002) }; /* 127.0.0.2: B's sync addr */
+        if (tx < 0 || bind(tx, (struct sockaddr *)&src, sizeof(src)) != 0)
+            return fail("gate test: cannot bind source socket");
         uint8_t hb[17] = {0};
         uint64_t ts = realtime_ms() & 0xffffffffu;
         hb[0] = 0; /* binary heartbeat */
