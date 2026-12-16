@@ -742,6 +742,8 @@ pretty_print_option(unsigned int code, unsigned char *data, int len,
 			switch (fmtbuf[j]) {
 			case 't':
 				if (emit_quotes) {
+					if (opleft < 2)
+						goto toobig;
 					*op++ = '"';
 					opleft--;
 				}
@@ -750,6 +752,8 @@ pretty_print_option(unsigned int code, unsigned char *data, int len,
 					    !isprint(*dp)) {
 						if (dp + 1 != data + len ||
 						    *dp != 0) {
+							if (opleft < 5)
+								goto toobig;
 							snprintf(op, opleft,
 							    "\\%03o", *dp);
 							op += 4;
@@ -760,15 +764,21 @@ pretty_print_option(unsigned int code, unsigned char *data, int len,
 					    *dp == '$' ||
 					    *dp == '`' ||
 					    *dp == '\\') {
+						if (opleft < 3)
+							goto toobig;
 						*op++ = '\\';
 						*op++ = *dp;
 						opleft -= 2;
 					} else {
+						if (opleft < 2)
+							goto toobig;
 						*op++ = *dp;
 						opleft--;
 					}
 				}
 				if (emit_quotes) {
+					if (opleft < 2)
+						goto toobig;
 					*op++ = '"';
 					opleft--;
 				}

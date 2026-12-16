@@ -10,6 +10,9 @@
 #include "dhcpd.h"
 #include "internal.h"
 
+extern const char *option_as_string(unsigned int, unsigned char *, int);
+extern int check_classless_option(unsigned char *, int);
+
 static int fail(const char *what)
 {
     printf("dhcp_test: FAIL (%s)\n", what);
@@ -338,6 +341,27 @@ int main(void)
             return fail("force discover while selecting");
         if (client->state != S_SELECTING || client->xid != selecting_xid)
             return fail("force discover restarted an in-flight exchange");
+    }
+
+    /* Long option payloads must be refused by the fixed option formatters
+     * instead of overrunning their static buffers. */
+    {
+        static unsigned char big[3000];
+        memset(big, 'a', sizeof(big));
+        if (strcmp(option_as_string(DHO_HOST_NAME, big, sizeof(big)),
+                   "<error>") != 0)
+            return fail("option_as_string did not bound long data");
+        if (strcmp(pretty_print_option(DHO_HOST_NAME, big, sizeof(big), 0, 0),
+                   "<error>") != 0)
+            return fail("pretty_print_option did not bound long data");
+
+        /* Truncated classless route: width 24 needs 3 address bytes + router. */
+        static unsigned char trunc[5] = { 24, 10, 0, 0, 0 };
+        if (check_classless_option(trunc, sizeof(trunc)) != 0)
+            return fail("truncated classless route accepted");
+        static unsigned char good[6] = { 8, 10, 0, 0, 0, 1 };
+        if (check_classless_option(good, sizeof(good)) != 1)
+            return fail("valid classless route rejected");
     }
 
     printf("dhcp_test: OK\n");

@@ -1882,10 +1882,22 @@ cancel:
 		/* Retention beats expiry (plan §5): keep the last-known-good
 		   configuration applied and keep trying. */
 		if (core_retention) {
+			int already_retained = retention_active;
 			retention_enter(ip);
 			if (core_retention_rediscover) {
 				ip->client->state = S_INIT;
 				state_init(ip);
+				return;
+			}
+			if (already_retained) {
+				/* state_bound()->send_request() re-enters here;
+				   retry later instead of recursing forever. */
+				long retry = core_renew_retry_interval_s > 0 ?
+				    core_renew_retry_interval_s :
+				    ip->client->config->initial_interval;
+				if (retry <= 0)
+					retry = 10;
+				add_timeout(cur_time + retry, send_request, ip);
 				return;
 			}
 			ip->client->state = S_BOUND;
@@ -2951,6 +2963,16 @@ check_classless_option(unsigned char *data, int len)
 	}
 	while(i < len) {
 		width = data[i++];
+		if (width > 32) {
+			warning("Incorrect subnet width: %d", width);
+			return (0);
+		}
+		/* Need the destination bytes (width bits, rounded up) plus the
+		 * 4-byte router before touching data[i..]. */
+		if (i + (width > 0 ? (width + 7) / 8 : 0) + 4 > len) {
+			warning("Incorrect data length: %d (must be %d)", len, i);
+			return (0);
+		}
 		if (width == 0) {
 			i += 4;
 			continue;
@@ -3122,16 +3144,22 @@ option_as_string(unsigned int code, unsigned char *data, int len)
 	for (; dp < data + len; dp++) {
 		if (!isascii(*dp) || !isprint(*dp)) {
 			if (dp + 1 != data + len || *dp != 0) {
+				if (opleft < 5)
+					goto toobig;
 				snprintf(op, opleft, "\\%03o", *dp);
 				op += 4;
 				opleft -= 4;
 			}
 		} else if (*dp == '"' || *dp == '\'' || *dp == '$' ||
 		    *dp == '`' || *dp == '\\') {
+			if (opleft < 3)
+				goto toobig;
 			*op++ = '\\';
 			*op++ = *dp;
 			opleft -= 2;
 		} else {
+			if (opleft < 2)
+				goto toobig;
 			*op++ = *dp;
 			opleft--;
 		}
