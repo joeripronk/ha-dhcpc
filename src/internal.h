@@ -74,6 +74,11 @@ struct hadc_ctx {
      * dataplane+VIP announce is done (and optionally after start delay). */
     bool promotion_pending;
     uint64_t gwping_start_after_ms;
+    /* Worker -> main handoff for DHCP core actions: the maintenance worker's
+     * gateway probe decides what to do, but the single-threaded DHCP core may
+     * only be driven from the main loop (hadc_dhcpcore_step). Written by the
+     * worker, consumed by the main loop with __atomic builtins. */
+    int core_action; /* HADC_CORE_ACTION_* */
 
     /* Seamless takeover handshake (SEAMLESS_TAKEOVER.md, new-master side): the
      * live peer that handed master over to us (set on an accepted role_change
@@ -123,14 +128,40 @@ void hadc_sha256(const void *data, size_t len, uint8_t out[32]);
  * from the takeover_ack handler and the finalize deadline. */
 void hadc_promotion_finalize_complete(hadc_ctx_t *ctx, const char *reason);
 
-/* gateway-reachability probe (ping.c): master pings the lease gateway every
- * second after a promote and fails over after 3 consecutive misses; start sends
- * the first probe at once, tick drives the cadence and reply timeout, results
- * are logged and feed the executor's master default-route failover
- * (apply.master_backup_gateway). */
+/* gateway-reachability probe (ping.c): master pings the lease gateway after a
+ * promote and fails over after gateway_probe_fail_threshold consecutive
+ * misses; start sends the first probe at once, tick drives the cadence and
+ * reply timeout, results are logged and feed the executor's master
+ * default-route failover (apply.master_backup_gateway). Once the gateway is
+ * pronounced dead the probe backs off and a fresh DHCP DISCOVER is requested
+ * through the main loop. */
 void hadc_gwping_start(hadc_ctx_t *ctx);
 void hadc_gwping_stop(hadc_ctx_t *ctx);
 bool hadc_gwping_tick(hadc_ctx_t *ctx); /* true when the reachability verdict changed */
+/* A lease (or its loss) was just applied on the main loop: probe the possibly
+ * new gateway immediately. The dead verdict is kept until a reply proves the
+ * path, so the backup default route is not restored unverified. */
+void hadc_gwping_lease_applied(hadc_ctx_t *ctx);
+
+/* DHCP core actions requested from the maintenance worker (ctx->core_action):
+ * the worker never touches the single-threaded core itself. */
+#define HADC_CORE_ACTION_NONE     0
+#define HADC_CORE_ACTION_RENEW    1
+#define HADC_CORE_ACTION_DISCOVER 2
+
+/* Hand an action to the main loop (any thread) / take it on the main loop.
+ * A later request replaces an unconsumed one: the actions are idempotent
+ * "re-enter the core" requests, not a queue. */
+static inline void hadc_core_action_request(hadc_ctx_t *ctx, int action)
+{
+    __atomic_store_n(&ctx->core_action, action, __ATOMIC_RELEASE);
+}
+
+static inline int hadc_core_action_take(hadc_ctx_t *ctx)
+{
+    return __atomic_exchange_n(&ctx->core_action, HADC_CORE_ACTION_NONE,
+                               __ATOMIC_ACQ_REL);
+}
 
 /* True while this node must own the primary forwarding path (lease default
  * route): as master, during a handoff hold and its post-handoff grace, and as

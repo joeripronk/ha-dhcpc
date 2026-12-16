@@ -249,10 +249,13 @@ restarts only. Tests: `tests/ospf-grace-netns-test.sh`,
   debug), info when it answers again. While a probe verdict is unreachable, or
   while there is no lease IP yet, the default route moves to
   `apply.master_backup_gateway` if it is set, and hands back to the lease
-  gateway as soon as the gateway answers again. The master also reacts with DHCP
-  recovery actions (renew, escalating to a forced DISCOVER after prolonged
-  unreachability) while retained. Gateways that filter ICMP echo therefore also
-  trigger the failover (routing/ARP is otherwise unaffected).
+  gateway as soon as the gateway answers again. On the dead verdict the master
+  requests a fresh DHCP DISCOVER (repeats are rate-limited while the gateway
+  stays dead) and backs the probe off to a slow recovery cadence; a lease
+  update probes the (possibly new) gateway immediately, and the backup route
+  is only handed back once a reply proves the path. Gateways that filter ICMP
+  echo therefore also trigger the failover (routing/ARP is otherwise
+  unaffected).
 - **Safety rules:** only the master sends DHCP packets; only the master may
   DECLINE/RELEASE; slaves never expire the lease; a node in the minority partition
   keeps its config (retention) and does not self-promote (`quorum: majority`);

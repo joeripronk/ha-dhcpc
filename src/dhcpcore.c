@@ -143,12 +143,14 @@ static void adapter_on_reason(void *arg, const char *reason,
                 g_lease_version = ctx->lease.version;
             l.version = ++g_lease_version;
             g_cb->on_lease_update(g_cbarg, &l);
+            hadc_gwping_lease_applied(ctx); /* probe the (possibly new) gateway now */
         }
         return;
     }
-    if ((strcmp(reason, "EXPIRE") == 0 || strcmp(reason, "FAIL") == 0) &&
-        g_cb->on_lease_update != NULL) {
-        g_cb->on_lease_update(g_cbarg, NULL);
+    if (strcmp(reason, "EXPIRE") == 0 || strcmp(reason, "FAIL") == 0) {
+        if (g_cb->on_lease_update != NULL)
+            g_cb->on_lease_update(g_cbarg, NULL);
+        hadc_gwping_lease_applied(ctx);
         return;
     }
     hadc_dbg("dhcpcore: reason %s (no daemon action)", reason);
@@ -475,6 +477,12 @@ int hadc_dhcpcore_write_lease_file(const hadc_ctx_t *ctx, const hadc_lease_t *le
 
 int hadc_dhcpcore_step(hadc_ctx_t *ctx)
 {
-    (void)ctx;
+    /* The maintenance worker only requests actions (ctx->core_action); the
+     * single-threaded core is driven here, on the main loop. */
+    int action = hadc_core_action_take(ctx);
+    if (action == HADC_CORE_ACTION_DISCOVER)
+        (void)hadc_dhcpcore_force_discover(ctx);
+    else if (action == HADC_CORE_ACTION_RENEW)
+        (void)hadc_dhcpcore_force_renew(ctx);
     return 0;
 }

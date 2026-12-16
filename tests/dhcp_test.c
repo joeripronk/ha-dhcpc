@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "dhcpd.h"
+#include "internal.h"
 
 static int fail(const char *what)
 {
@@ -120,6 +121,25 @@ int main(void)
     if (client->offered_leases != NULL)
         return fail("xid-mismatched offer recorded");
     raw.xid = xid;
+
+    /* A repeated OFFER for a lease we already recorded must still drive
+     * selection: a forced rediscover can have cancelled the pending selection
+     * timeout, and ignoring every repeat as "already seen" would stall the
+     * exchange until the next forced rediscover. */
+    client->state = S_SELECTING;
+    client->offered_leases = calloc(1, sizeof(*lease));
+    if (!client->offered_leases)
+        return fail("offered lease alloc");
+    client->offered_leases->address.len = 4;
+    memcpy(client->offered_leases->address.iabuf, &raw.yiaddr, 4);
+    client->offered_leases->options[DHO_DHCP_MESSAGE_TYPE].data = malloc(1);
+    if (!client->offered_leases->options[DHO_DHCP_MESSAGE_TYPE].data)
+        return fail("offered lease option alloc");
+    client->offered_leases->options[DHO_DHCP_MESSAGE_TYPE].data[0] = DHCPOFFER;
+    client->offered_leases->options[DHO_DHCP_MESSAGE_TYPE].len = 1;
+    dhcpoffer(&pkt);
+    if (client->state != S_REQUESTING)
+        return fail("repeated offer did not drive selection");
 
     /* The reported case: the core resumed on the daemon's persisted lease, so
      * the transaction ids the servers keep answering are not ours. A NAK from
@@ -284,6 +304,41 @@ int main(void)
         return fail("resume with no lease");
     if (client->state != S_SELECTING)
         return fail("resume with no lease must reboot to select");
+
+    /* Worker -> main handoff for core actions: the gateway probe's tick stores
+     * the action, the main-loop step takes it exactly once (a later request
+     * replaces an unconsumed one; they are idempotent re-entry requests). */
+    {
+        hadc_ctx_t hctx;
+        memset(&hctx, 0, sizeof(hctx));
+        hadc_core_action_request(&hctx, HADC_CORE_ACTION_DISCOVER);
+        if (hadc_core_action_take(&hctx) != HADC_CORE_ACTION_DISCOVER)
+            return fail("core action not handed over");
+        if (hadc_core_action_take(&hctx) != HADC_CORE_ACTION_NONE)
+            return fail("core action taken twice");
+        hadc_core_action_request(&hctx, HADC_CORE_ACTION_RENEW);
+        hadc_core_action_request(&hctx, HADC_CORE_ACTION_DISCOVER);
+        if (hadc_core_action_take(&hctx) != HADC_CORE_ACTION_DISCOVER)
+            return fail("latest core action not kept");
+    }
+
+    /* A dead gateway requests a fresh DISCOVER: from BOUND the core re-enters
+     * SELECTING while the old lease stays active until the next ACK. */
+    client->state = S_BOUND;
+    if (dhcp_core_force_discover("dhcp_test0") != 0)
+        return fail("force discover");
+    if (client->state != S_SELECTING)
+        return fail("force discover must re-enter selecting");
+
+    /* A forced rediscover while a DORA exchange is in flight is a no-op: it
+     * must not restart the exchange (and rotate the xid) every probe tick. */
+    {
+        uint32_t selecting_xid = client->xid;
+        if (dhcp_core_force_discover("dhcp_test0") != 0)
+            return fail("force discover while selecting");
+        if (client->state != S_SELECTING || client->xid != selecting_xid)
+            return fail("force discover restarted an in-flight exchange");
+    }
 
     printf("dhcp_test: OK\n");
     return 0;

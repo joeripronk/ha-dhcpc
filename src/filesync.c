@@ -86,10 +86,15 @@
 
 /* Notify bits that mean "a synced file changed". IN_MOVED_FROM is a delete
  * for our purposes (file moved out of a watched dir); IN_ATTRIB carries
- * chmod/chown, which we now replicate. IN_MODIFY is deliberately excluded:
- * it fires mid-write and CLOSE_WRITE is the authoritative end-of-write. */
-#define HFS_IN_MASK (IN_CLOSE_WRITE | IN_MOVED_TO | IN_ATTRIB | \
+ * chmod/chown, which we now replicate; IN_CREATE lets us notice new files and
+ * subdirectories. IN_MODIFY is deliberately excluded: it fires mid-write and
+ * CLOSE_WRITE is the authoritative end-of-write. */
+#define HFS_IN_MASK (IN_CLOSE_WRITE | IN_MOVED_TO | IN_ATTRIB | IN_CREATE | \
                      IN_DELETE | IN_MOVED_FROM)
+
+/* Bound on recursive watch installation, so a pathological tree (or a bind
+ * mount loop) cannot recurse forever. */
+#define HFS_WATCH_MAX_DEPTH 64
 
 typedef struct {
     uint32_t magic;
@@ -194,6 +199,11 @@ static filesync_t g_fs;
 /* Slave reconnect schedule, shared across conn slots. */
 static uint64_t g_retry_at_ms;
 static unsigned g_retry_backoff_ms = HFS_RECONNECT_MIN_MS;
+
+/* Last periodic reconciliation pass; inotify is best effort and can lose or
+ * miss events (unwatched subdirectories, queue overflow), so the configured
+ * interval is a safety net that re-scans and re-diffs the whole tree. */
+static uint64_t g_last_scan_ms;
 
 static void conn_close(fs_conn_t *c);
 static void fs_diff_into_conn(fs_conn_t *c);
@@ -1224,6 +1234,60 @@ static void accept_peers(int lfd)
     }
 }
 
+/* Install inotify watches for one configured path. A regular file is watched
+ * through its parent directory; a directory is watched together with every
+ * subdirectory, recursively, because replication is recursive for paths with a
+ * trailing '/' (e.g. /etc/kea/leases/ lives below /etc/kea/). inotify_add_watch
+ * is idempotent per inode, so re-running this after a rescan only fills gaps
+ * left by newly created or recreated directories. */
+static void watch_tree(int ino, const char *path, int depth)
+{
+    struct stat st;
+    if (lstat(path, &st) < 0)
+        return;
+    if (!S_ISDIR(st.st_mode)) {
+        char dir[HADC_PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s", path);
+        char *slash = strrchr(dir, '/');
+        if (slash && slash != dir)
+            *slash = '\0';
+        else
+            snprintf(dir, sizeof(dir), "/");
+        if (inotify_add_watch(ino, dir, HFS_IN_MASK) < 0)
+            hadc_dbg("filesync: cannot watch %s: %s", dir, strerror(errno));
+        return;
+    }
+    if (inotify_add_watch(ino, path, HFS_IN_MASK) < 0)
+        hadc_dbg("filesync: cannot watch %s: %s", path, strerror(errno));
+    if (depth >= HFS_WATCH_MAX_DEPTH)
+        return;
+    DIR *d = opendir(path);
+    if (!d)
+        return;
+    const struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+            continue;
+        char child[HADC_PATH_MAX];
+        int w = snprintf(child, sizeof(child), "%s%s%s", path,
+                         path[strlen(path) - 1] == '/' ? "" : "/", de->d_name);
+        if (w < 0 || (size_t)w >= sizeof(child))
+            continue;
+        struct stat cs;
+        if (lstat(child, &cs) == 0 && S_ISDIR(cs.st_mode))
+            watch_tree(ino, child, depth + 1);
+    }
+    closedir(d);
+}
+
+static void fs_add_watches(void)
+{
+    if (!g_fs.ctx || g_fs.inotify_fd < 0)
+        return;
+    for (size_t i = 0; i < g_fs.ctx->conf.filesync.n_paths; i++)
+        watch_tree(g_fs.inotify_fd, g_fs.ctx->conf.filesync.paths[i], 0);
+}
+
 /* Drain inotify events. Any change triggers a full re-scan of the configured
  * paths; the diff against the previous snapshot yields both new/changed files
  * and deletions, so event names are not needed here. */
@@ -1237,12 +1301,15 @@ static void read_inotify(int fd)
         bool changed = false;
         for (char *p = buf; p + sizeof(struct inotify_event) <= buf + n; ) {
             const struct inotify_event *ev = (const struct inotify_event *)p;
-            if (ev->mask & HFS_IN_MASK)
+            if (ev->mask & (HFS_IN_MASK | IN_Q_OVERFLOW))
                 changed = true;
             p += sizeof(struct inotify_event) + ev->len;
         }
-        if (changed && g_fs.ctx && is_master(g_fs.ctx))
+        if (changed && g_fs.ctx && is_master(g_fs.ctx)) {
+            /* A new directory may need a watch before its contents change. */
+            fs_add_watches();
             fs_on_local_change();
+        }
     }
 }
 
@@ -1291,10 +1358,26 @@ static int fs_resize_conns(void)
 
 /* ---------- event loop ---------- */
 
+/* Safety net independent of inotify: reconcile the whole tree every
+ * sync.interval_s so missed events cannot leave slaves stale. */
+static void fs_reconcile_tick(const hadc_ctx_t *ctx, uint64_t now)
+{
+    if (!ctx || !ctx->conf.filesync.interval_s)
+        return;
+    if (now - g_last_scan_ms < (uint64_t)ctx->conf.filesync.interval_s * 1000)
+        return;
+    g_last_scan_ms = now;
+    if (is_master(ctx)) {
+        fs_add_watches();
+        fs_on_local_change();
+    }
+}
+
 static void *fs_thread(void *arg)
 {
     (void)arg;
     const hadc_ctx_t *ctx = g_fs.ctx;
+    g_last_scan_ms = now_ms();
     while (!g_fs.stop) {
         if (ctx && fs_resize_conns() != 0)
             hadc_warn("filesync: cannot resize connection pool");
@@ -1345,6 +1428,9 @@ static void *fs_thread(void *arg)
                 continue;
             break;
         }
+        /* Safety net independent of inotify: reconcile the whole tree every
+         * sync.interval_s so missed events cannot leave slaves stale. */
+        fs_reconcile_tick(ctx, now_ms());
         for (size_t k = 0; k < (size_t)np; k++) {
             int ci = conn_idx[k];
             if (ci < 0) {
@@ -1425,23 +1511,9 @@ int hadc_filesync_init(hadc_ctx_t *ctx)
     }
 
     int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (ino >= 0) {
-        for (size_t i = 0; i < ctx->conf.filesync.n_paths; i++) {
-            const char *p = ctx->conf.filesync.paths[i];
-            char dir[HADC_PATH_MAX];
-            struct stat st;
-            if (!stat(p, &st) && S_ISREG(st.st_mode)) {
-                snprintf(dir, sizeof(dir), "%s", p);
-                char *slash = strrchr(dir, '/');
-                if (slash) *slash = '\0'; else snprintf(dir, sizeof(dir), ".");
-            } else {
-                snprintf(dir, sizeof(dir), "%s", p);
-            }
-            if (inotify_add_watch(ino, dir, HFS_IN_MASK) < 0)
-                hadc_dbg("filesync: cannot watch %s: %s", dir, strerror(errno));
-        }
-    }
     g_fs.inotify_fd = ino;
+    if (ino >= 0)
+        fs_add_watches();
     g_fs.stop = 0;
     g_fs.n_local = collect_files(g_fs.local, HFS_MAX_FILES);
     if (pthread_create(&g_fs.thread, NULL, fs_thread, NULL) != 0) {

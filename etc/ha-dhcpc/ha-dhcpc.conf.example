@@ -46,7 +46,7 @@ apply:
   gateway_probe: true            # ping lease gateway for liveness (master-only)
   gateway_probe_interval_ms: 10000  # probe interval (ms)
   gateway_probe_timeout_ms: 2000    # reply timeout (ms)
-  gateway_probe_fail_threshold: 3   # consecutive misses -> unreachable/failover
+  gateway_probe_fail_threshold: 3   # consecutive misses -> unreachable, fresh DISCOVER
   suppress_member_dad: true    # compatibility no-op
   arp_responder: true          # compatibility no-op (the VIP owner answers)
   announce_gratuitous: true    # gratuitous ARP on promotion

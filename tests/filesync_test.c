@@ -393,6 +393,58 @@ static void test_meta_only(const char *dir)
     unlink(target);
 }
 
+/* A change in a subdirectory must be seen: watches are installed recursively
+ * for configured directories, and a periodic tick reconciles even when an
+ * inotify event was missed. */
+static void test_recursive_watch(const char *dir)
+{
+    g_fs.stop = 0;
+    char sub[HADC_PATH_MAX];
+    snprintf(sub, sizeof(sub), "%s/sub", dir);
+    CHECK(mkdir(sub, 0755) == 0);
+
+    hadc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.role = HADC_ROLE_MASTER;
+    snprintf(ctx.conf.filesync.paths[0], HADC_PATH_MAX, "%s/", dir);
+    ctx.conf.filesync.n_paths = 1;
+    ctx.conf.filesync.interval_s = 30;
+    g_fs.ctx = &ctx;
+
+    g_fs.inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    CHECK(g_fs.inotify_fd >= 0);
+    fs_add_watches();
+    g_fs.n_local = collect_files(g_fs.local, HFS_MAX_FILES);
+
+    /* Inotify path: a write below the subdirectory is noticed. */
+    char f1[HADC_PATH_MAX];
+    snprintf(f1, sizeof(f1), "%s/lease.csv", sub);
+    FILE *f = fopen(f1, "w");
+    CHECK(f != NULL);
+    if (f) { fputs("one", f); fclose(f); }
+    read_inotify(g_fs.inotify_fd);
+    CHECK(meta_index(g_fs.local, g_fs.n_local, f1) < g_fs.n_local);
+
+    /* Periodic path: a change that produced no processed event is still
+     * reconciled once the interval elapses (not before). */
+    char f2[HADC_PATH_MAX];
+    snprintf(f2, sizeof(f2), "%s/other.csv", sub);
+    f = fopen(f2, "w");
+    CHECK(f != NULL);
+    if (f) { fputs("two", f); fclose(f); }
+    g_last_scan_ms = 0;
+    fs_reconcile_tick(&ctx, 29999);
+    CHECK(meta_index(g_fs.local, g_fs.n_local, f2) == g_fs.n_local);
+    fs_reconcile_tick(&ctx, 30000);
+    CHECK(meta_index(g_fs.local, g_fs.n_local, f2) < g_fs.n_local);
+
+    close(g_fs.inotify_fd);
+    g_fs.inotify_fd = -1;
+    unlink(f1);
+    unlink(f2);
+    rmdir(sub);
+}
+
 /* Pool is 2 slots per cluster member and carries live slots across resizes. */
 static void test_pool_resize(void)
 {
@@ -434,6 +486,7 @@ int main(void)
     test_view_diff(dir);
     test_pipeline(mdir, sdir);
     test_meta_only(dir);
+    test_recursive_watch(dir);
 
     rmdir(dir);
     rmdir(mdir);

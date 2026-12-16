@@ -1,9 +1,12 @@
 /* Gateway-reachability probe (layer-3 liveness): after a promote the master
  * pings the lease's gateway on a configured interval/timeout, so a silent
  * uplink failure is visible in the log and can move the default route to
- * apply.master_backup_gateway while the gateway stays silent. Kernel ping
- * sockets (SOCK_DGRAM/ICMP) are tried first, falling back to a raw ICMP socket
- * when unavailable. */
+ * apply.master_backup_gateway while the gateway stays silent. Once the gateway
+ * is pronounced dead (gateway_probe_fail_threshold consecutive misses) the
+ * probe backs off and a fresh DHCP DISCOVER is requested, so a dead path is
+ * renegotiated instead of being pinged forever. Kernel ping sockets
+ * (SOCK_DGRAM/ICMP) are tried first, falling back to a raw ICMP socket when
+ * unavailable. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/ip.h>
@@ -29,6 +32,14 @@
  * The total echo packet is the standard 64 bytes: some CPE/DSLAM gear simply
  * does not answer smaller echoes. */
 #define GWPING_PAYLOAD 56
+
+/* After the dead verdict: stop hammering the gateway at the configured
+ * interval, but keep a slow probe so a recovered path is noticed even without
+ * a lease event. A lease update probes immediately (lease_applied). */
+#define GWPING_DEAD_INTERVAL_MS 30000
+/* Minimum spacing between DISCOVER requests while the gateway stays dead: a
+ * discovery storm against a reachable DHCP server is worse than a dead path. */
+#define GWPING_REDISCOVER_MS 30000
 
 static const char g_token[16] = "ha-dhcpc-gwping";
 static int g_fd = -1;
@@ -198,11 +209,11 @@ static void ping_ready(hadc_ctx_t *ctx, int fd)
         validate_retained_lease(ctx);
 }
 
-static void send_probe(const hadc_ctx_t *ctx, uint64_t now)
+static void send_probe(struct in_addr gateway, uint64_t now)
 {
     uint8_t buf[sizeof(struct icmphdr) + GWPING_PAYLOAD];
     struct icmphdr *icmp = (struct icmphdr *)buf;
-    struct sockaddr_in to = { .sin_family = AF_INET, .sin_addr = ctx->lease.gateway };
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_addr = gateway };
     if (!g_cached_pid)
         g_cached_pid = getpid();
     uint32_t pid = (uint32_t)g_cached_pid, seq = ++g_seq;
@@ -318,9 +329,18 @@ void hadc_gwping_stop(hadc_ctx_t *ctx)
     hadc_maint_unlock();
 }
 
+/* The tick runs on the maintenance worker, but the DHCP core is
+ * single-threaded and pumped from the main loop: hand the action over
+ * (hadc_dhcpcore_step executes it) instead of touching core state here. */
+static void request_core_action(hadc_ctx_t *ctx, int action)
+{
+    hadc_core_action_request(ctx, action);
+}
+
 bool hadc_gwping_tick(hadc_ctx_t *ctx)
 {
     bool verdict_changed = false;
+    struct in_addr gateway = { .s_addr = 0 };
     hadc_maint_lock(); /* serializes ping globals with the main loop (ping_ready); recursive */
     if (ctx->role != HADC_ROLE_MASTER) {
         ctx->gwping_start_after_ms = 0;
@@ -338,6 +358,9 @@ bool hadc_gwping_tick(hadc_ctx_t *ctx)
         hadc_maint_unlock();
         return verdict_changed;
     }
+    hadc_cluster_lock(); /* lease is written by the main loop under hb_lock */
+    gateway = ctx->lease.gateway;
+    hadc_cluster_unlock();
     uint64_t now = (uint64_t)hadc_now_ms();
     if (g_awaiting && now - g_last_send_ms >= g_timeout_ms) {
         g_awaiting = false;
@@ -349,35 +372,46 @@ bool hadc_gwping_tick(hadc_ctx_t *ctx)
                 g_unreachable_logged = true;
                 g_unreachable_since_ms = now;
                 verdict_changed = true;
-                hadc_warn("gwping: gateway %s unreachable (%u consecutive probes without reply, timeout %ums); forcing DHCP renew",
-                          hadc_ipv4_format((struct in_addr){ .s_addr = ctx->lease.gateway.s_addr }, gwbuf, sizeof(gwbuf)),
-                          g_failures, g_timeout_ms);
-                /* The maintenance tick reconciles immediately afterwards; let
-                 * that single pass do the routing/executor work. */
-                hadc_dhcpcore_force_renew(ctx);
+                hadc_warn("gwping: gateway %s unreachable (%u consecutive probes without reply, timeout %ums); requesting a fresh DHCP DISCOVER",
+                          hadc_ipv4_format(gateway, gwbuf, sizeof(gwbuf)), g_failures, g_timeout_ms);
+                request_core_action(ctx, HADC_CORE_ACTION_DISCOVER);
+                g_last_discover_ms = now;
             } else {
                 g_unreachable = true;
-                hadc_dbg("gwping: gateway unreachable (repeated; probes continue)");
-                if (g_unreachable_since_ms == 0)
-                    g_unreachable_since_ms = now;
-                /* Unicast renew can stay stuck on a dead path; escalate to
-                 * DISCOVER while the gateway remains unreachable. */
-                if (now - g_unreachable_since_ms >= 120000 &&
-                    now - g_last_discover_ms >= 120000) {
-                    hadc_warn("gwping: gateway still unreachable; forcing DHCP discover recovery");
-                    if (hadc_dhcpcore_force_discover(ctx) == 0)
-                        g_last_discover_ms = now;
-                    else
-                        hadc_dhcpcore_force_renew(ctx);
+                hadc_dbg("gwping: gateway unreachable (repeated; probing every %ums)",
+                         GWPING_DEAD_INTERVAL_MS);
+                /* Unicast renew can stay stuck on a dead path; keep asking for a
+                 * DISCOVER while the gateway remains unreachable, rate-limited. */
+                if (now - g_unreachable_since_ms >= GWPING_REDISCOVER_MS &&
+                    now - g_last_discover_ms >= GWPING_REDISCOVER_MS) {
+                    hadc_warn("gwping: gateway still unreachable; requesting a fresh DHCP DISCOVER again");
+                    request_core_action(ctx, HADC_CORE_ACTION_DISCOVER);
+                    g_last_discover_ms = now;
                 }
             }
         }
     }
-    if (ctx->lease.gateway.s_addr && !g_awaiting &&
-        now - g_last_send_ms >= g_interval_ms)
-        send_probe(ctx, now);
+    if (gateway.s_addr && !g_awaiting &&
+        now - g_last_send_ms >= (g_unreachable ? GWPING_DEAD_INTERVAL_MS : g_interval_ms))
+        send_probe(gateway, now);
     hadc_maint_unlock();
     return verdict_changed;
+}
+
+/* A lease was just applied (or lost) on the main loop: probe the (possibly
+ * new) gateway at once instead of waiting out the current interval, and start a
+ * fresh failure count while no verdict is set. The dead verdict itself is kept
+ * until an echo reply proves the path again, so the backup default route is
+ * never restored on an unverified gateway. */
+void hadc_gwping_lease_applied(hadc_ctx_t *ctx)
+{
+    (void)ctx;
+    hadc_maint_lock();
+    g_awaiting = false;  /* drop an in-flight probe for the old lease */
+    g_last_send_ms = 0;  /* the next tick probes immediately */
+    if (!g_unreachable)
+        g_failures = 0;
+    hadc_maint_unlock();
 }
 
 bool hadc_gwping_unreachable(void)

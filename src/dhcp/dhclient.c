@@ -309,7 +309,8 @@ dhcp_core_set_retention(int enabled, int rediscover, long backoff_min_s,
 
 static long core_rate_limit_ms;		/* 0 = no pacing */
 static long core_renew_retry_interval_s;	/* 0 = exponential backoff */
-static time_t rate_last_send;		/* scheduled time of last send; 0 = none */
+static time_t rate_last_send;		/* earliest time the next send may go out;
+					 * 0 = no window */
 
 #define PACED_SLOTS 8
 struct paced_packet {
@@ -458,22 +459,16 @@ paced_flush(void *x)
 {
 	struct paced_packet *p = x;
 	struct interface_info *ip = p->ip;
-	long remaining_ms;
 
 	if (ip == NULL)
 		return;
-	if (core_rate_limit_ms > 0 && rate_last_send != 0) {
-		remaining_ms = core_rate_limit_ms -
-		    (long)(cur_time - rate_last_send) * 1000;
-		if (remaining_ms > 0) {
-			/* Another slot took this window; re-arm. */
-			add_timeout(cur_time + (remaining_ms + 999) / 1000,
-			    paced_flush, p);
-			return;
-		}
+	if (rate_last_send != 0 && cur_time < rate_last_send) {
+		/* Another send moved the window; re-arm for the remainder. */
+		add_timeout(rate_last_send, paced_flush, p);
+		return;
 	}
 	p->ip = NULL;
-	rate_last_send = cur_time;
+	rate_last_send = cur_time + paced_min_interval();
 	send_packet_unpriv(privfd, &ip->client->packet,
 	    ip->client->packet_length, p->from, p->to);
 }
@@ -482,44 +477,41 @@ paced_flush(void *x)
  * Minimum interval between DHCPDISCOVER packets we send (ISP-side rate limits,
  * e.g. Odido NL fiber requires >= 10 s between DHCP packets). Only DISCOVERs
  * are paced; other messages (REQUEST/DECLINE/etc.) are sent immediately.
- * Sends due too soon are delayed with add_timeout(); delays are whole seconds.
+ * rate_last_send is the earliest time the next DISCOVER may go out; a send due
+ * too soon is queued (one slot per interface) and flushed with add_timeout().
  * Returns the delay in seconds (0 if sent immediately).
  */
 static int
 paced_send_packet(struct interface_info *ip, struct in_addr from,
     struct in_addr to, int pace_discover)
 {
-	long remaining_ms;
+	long interval_s = paced_min_interval();
 	int i, delay_s;
 
-	if (!pace_discover || core_rate_limit_ms <= 0) {
+	if (!pace_discover || interval_s <= 0) {
 		send_packet_unpriv(privfd, &ip->client->packet,
 		    ip->client->packet_length, from, to);
 		return (0);
 	}
-	if (rate_last_send != 0) {
-		remaining_ms = core_rate_limit_ms -
-		    (long)(cur_time - rate_last_send) * 1000;
-		if (remaining_ms > 0) {
-			delay_s = (int)((remaining_ms + 999) / 1000);
-			for (i = 0; i < PACED_SLOTS; i++) {
-				if (paced_slots[i].ip != NULL)
-					continue;
-				paced_slots[i].ip = ip;
-				paced_slots[i].from = from;
-				paced_slots[i].to = to;
-				add_timeout(cur_time + delay_s,
-				    paced_flush, &paced_slots[i]);
-				/* Reserve the window so queued sends stay
-				   sequential instead of firing together. */
-				rate_last_send = cur_time + delay_s;
-				debug("rate limit: send delayed %d s", delay_s);
-				return (delay_s);
-			}
-			/* No free slot: send now rather than drop. */
+	if (rate_last_send != 0 && cur_time < rate_last_send) {
+		delay_s = (int)(rate_last_send - cur_time);
+		for (i = 0; i < PACED_SLOTS; i++)
+			if (paced_slots[i].ip == ip)
+				return (delay_s); /* already queued */
+		for (i = 0; i < PACED_SLOTS; i++) {
+			if (paced_slots[i].ip != NULL)
+				continue;
+			paced_slots[i].ip = ip;
+			paced_slots[i].from = from;
+			paced_slots[i].to = to;
+			add_timeout(rate_last_send, paced_flush,
+			    &paced_slots[i]);
+			debug("rate limit: send delayed %d s", delay_s);
+			return (delay_s);
 		}
+		/* No free slot: send now rather than drop. */
 	}
-	rate_last_send = cur_time;
+	rate_last_send = cur_time + interval_s;
 	send_packet_unpriv(privfd, &ip->client->packet,
 	    ip->client->packet_length, from, to);
 	return (0);
@@ -735,6 +727,15 @@ dhcp_core_force_discover(const char *interface)
 	for (ip = ifi; ip != NULL; ip = ip->next) {
 		if (strcmp(ip->name, interface) != 0 || ip->client == NULL)
 			continue;
+		/* A DORA exchange is already in flight: restarting it would
+		 * throw away the pending selection and keep re-offering
+		 * servers at "already seen", so the client could never
+		 * REQUEST. Let the running exchange finish; a path that is
+		 * genuinely stuck keeps retransmitting DISCOVER anyway. */
+		if (ip->client->state == S_SELECTING ||
+		    ip->client->state == S_REQUESTING ||
+		    ip->client->state == S_REBOOTING)
+			return (0);
 		cancel_timeouts_for(ip);
 		paced_cancel(ip);
 		ip->client->state = S_INIT;
@@ -1335,6 +1336,14 @@ dhcpoffer(struct packet *packet)
 		    &packet->raw->yiaddr, lease->address.len)) {
 			debug("%s already seen (%s).", name,
 			    piaddr(lease->address));
+			/* A server repeating its offer means the lease is
+			   still on the table. If we are selecting, act on it
+			   instead of waiting for a selection timeout that a
+			   forced rediscover may already have cancelled (then
+			   every repeat would be ignored and we would never
+			   REQUEST). */
+			if (ip->client->state == S_SELECTING)
+				state_selecting(ip);
 			return;
 		}
 	}
