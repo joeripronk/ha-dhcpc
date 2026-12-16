@@ -481,6 +481,13 @@ roles, `notify.sh` still maps master → `ha-dhcpc ctl promote` and backup/fault
   this.
 - Duplicate transaction safety: server-id pinned per lease (RFC 2131) — only the
   master touches it; a promoted master continues using it with the copied MAC.
+- DISCOVER send pacing (`dhcp.rate_limit_ms`): only DISCOVERs are paced, through
+  one shared send window. A send due too soon is queued and coalesced per
+  interface, and the window reopens after an actual send. A forced rediscover
+  (`ctl newip`, gateway-probe escalation) is intentionally a no-op while a DORA
+  exchange is already in flight (SELECTING/REQUESTING/REBOOTING), so probe ticks
+  cannot restart it every 30 s; a repeated OFFER for an already-recorded address
+  still drives selection instead of being ignored.
 - Sync/heartbeat uses the distinct per-node secondary addresses on the shared
   link, never the shared identity address; only the master owns the cluster
   addresses, so the kernel answers ARP/NS for them (and the master fires gARP on

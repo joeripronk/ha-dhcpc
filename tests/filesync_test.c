@@ -433,9 +433,9 @@ static void test_recursive_watch(const char *dir)
     CHECK(f != NULL);
     if (f) { fputs("two", f); fclose(f); }
     g_last_scan_ms = 0;
-    fs_reconcile_tick(&ctx, 29999);
+    fs_reconcile_tick(29999);
     CHECK(meta_index(g_fs.local, g_fs.n_local, f2) == g_fs.n_local);
-    fs_reconcile_tick(&ctx, 30000);
+    fs_reconcile_tick(30000);
     CHECK(meta_index(g_fs.local, g_fs.n_local, f2) < g_fs.n_local);
 
     close(g_fs.inotify_fd);

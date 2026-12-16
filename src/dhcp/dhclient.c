@@ -477,9 +477,13 @@ paced_flush(void *x)
  * Minimum interval between DHCPDISCOVER packets we send (ISP-side rate limits,
  * e.g. Odido NL fiber requires >= 10 s between DHCP packets). Only DISCOVERs
  * are paced; other messages (REQUEST/DECLINE/etc.) are sent immediately.
- * rate_last_send is the earliest time the next DISCOVER may go out; a send due
- * too soon is queued (one slot per interface) and flushed with add_timeout().
- * Returns the delay in seconds (0 if sent immediately).
+ *
+ * rate_last_send is the earliest time the next DISCOVER may go out, i.e. one
+ * shared window for every queued send, not a per-interface last-send stamp.
+ * A send due too soon is queued (at most one slot per interface: retransmits
+ * of the same DISCOVER coalesce) and flushed with add_timeout(); the flush
+ * opens the next window after it actually sends. Returns the delay in seconds
+ * (0 if sent immediately).
  */
 static int
 paced_send_packet(struct interface_info *ip, struct in_addr from,

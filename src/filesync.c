@@ -204,6 +204,8 @@ static unsigned g_retry_backoff_ms = HFS_RECONNECT_MIN_MS;
  * miss events (unwatched subdirectories, queue overflow), so the configured
  * interval is a safety net that re-scans and re-diffs the whole tree. */
 static uint64_t g_last_scan_ms;
+/* A full watch table would otherwise log on every rescan: warn once. */
+static bool g_watch_limit_warned;
 
 static void conn_close(fs_conn_t *c);
 static void fs_diff_into_conn(fs_conn_t *c);
@@ -1240,9 +1242,24 @@ static void accept_peers(int lfd)
  * trailing '/' (e.g. /etc/kea/leases/ lives below /etc/kea/). inotify_add_watch
  * is idempotent per inode, so re-running this after a rescan only fills gaps
  * left by newly created or recreated directories. */
+static void watch_add(int ino, const char *path)
+{
+    if (inotify_add_watch(ino, path, HFS_IN_MASK) >= 0)
+        return;
+    if (errno == ENOSPC && !g_watch_limit_warned) {
+        g_watch_limit_warned = true;
+        hadc_warn("filesync: inotify watch limit reached; falling back to the "
+                  "periodic reconcile (raise fs.inotify.max_user_watches)");
+        return;
+    }
+    hadc_dbg("filesync: cannot watch %s: %s", path, strerror(errno));
+}
+
 static void watch_tree(int ino, const char *path, int depth)
 {
     struct stat st;
+    if (path == NULL || path[0] == '\0')
+        return;
     if (lstat(path, &st) < 0)
         return;
     if (!S_ISDIR(st.st_mode)) {
@@ -1253,12 +1270,10 @@ static void watch_tree(int ino, const char *path, int depth)
             *slash = '\0';
         else
             snprintf(dir, sizeof(dir), "/");
-        if (inotify_add_watch(ino, dir, HFS_IN_MASK) < 0)
-            hadc_dbg("filesync: cannot watch %s: %s", dir, strerror(errno));
+        watch_add(ino, dir);
         return;
     }
-    if (inotify_add_watch(ino, path, HFS_IN_MASK) < 0)
-        hadc_dbg("filesync: cannot watch %s: %s", path, strerror(errno));
+    watch_add(ino, path);
     if (depth >= HFS_WATCH_MAX_DEPTH)
         return;
     DIR *d = opendir(path);
@@ -1298,16 +1313,20 @@ static void read_inotify(int fd)
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n <= 0)
             return;
-        bool changed = false;
+        bool changed = false, new_dir = false;
         for (char *p = buf; p + sizeof(struct inotify_event) <= buf + n; ) {
             const struct inotify_event *ev = (const struct inotify_event *)p;
             if (ev->mask & (HFS_IN_MASK | IN_Q_OVERFLOW))
                 changed = true;
+            /* Only a newly appearing directory can need a new watch; files in
+             * an already watched directory are covered. */
+            if ((ev->mask & IN_ISDIR) && (ev->mask & (IN_CREATE | IN_MOVED_TO)))
+                new_dir = true;
             p += sizeof(struct inotify_event) + ev->len;
         }
         if (changed && g_fs.ctx && is_master(g_fs.ctx)) {
-            /* A new directory may need a watch before its contents change. */
-            fs_add_watches();
+            if (new_dir)
+                fs_add_watches();
             fs_on_local_change();
         }
     }
@@ -1359,9 +1378,11 @@ static int fs_resize_conns(void)
 /* ---------- event loop ---------- */
 
 /* Safety net independent of inotify: reconcile the whole tree every
- * sync.interval_s so missed events cannot leave slaves stale. */
-static void fs_reconcile_tick(const hadc_ctx_t *ctx, uint64_t now)
+ * sync.interval_s so missed events cannot leave slaves stale. Reads g_fs.ctx
+ * on each pass so a reloaded interval is honored without a thread restart. */
+static void fs_reconcile_tick(uint64_t now)
 {
+    const hadc_ctx_t *ctx = g_fs.ctx;
     if (!ctx || !ctx->conf.filesync.interval_s)
         return;
     if (now - g_last_scan_ms < (uint64_t)ctx->conf.filesync.interval_s * 1000)
@@ -1430,7 +1451,7 @@ static void *fs_thread(void *arg)
         }
         /* Safety net independent of inotify: reconcile the whole tree every
          * sync.interval_s so missed events cannot leave slaves stale. */
-        fs_reconcile_tick(ctx, now_ms());
+        fs_reconcile_tick(now_ms());
         for (size_t k = 0; k < (size_t)np; k++) {
             int ci = conn_idx[k];
             if (ci < 0) {
