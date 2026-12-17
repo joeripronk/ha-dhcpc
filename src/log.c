@@ -27,24 +27,27 @@ bool hadc_log_enabled(hadc_log_level_t level)
 
 void hadc_log(hadc_log_level_t level, const char *fmt, ...)
 {
-    va_list ap, ap2;
+    va_list ap;
 
     if (level < g_min_level)
         return;
 
-    if (!g_syslog_open) {
-        openlog("ha-dhcpc", LOG_PID | LOG_NDELAY, LOG_DAEMON);
-        g_syslog_open = true;
-    }
-
     va_start(ap, fmt);
-    va_copy(ap2, ap);
-    fprintf(stderr, "ha-dhcpc[%d] %s ", (int)getpid(), LEVELS[level]);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-    fflush(stderr);
-    vsyslog(SYSLOG_LEVELS[level], fmt, ap2);
-    va_end(ap2);
+    /* Exactly one sink. Under systemd/procd stderr is captured into the same
+     * log as syslog, so writing both duplicates every message; on an
+     * interactive terminal keep the readable stderr form. */
+    if (isatty(STDERR_FILENO)) {
+        fprintf(stderr, "ha-dhcpc[%d] %s ", (int)getpid(), LEVELS[level]);
+        vfprintf(stderr, fmt, ap);
+        fputc('\n', stderr);
+        fflush(stderr);
+    } else {
+        if (!g_syslog_open) {
+            openlog("ha-dhcpc", LOG_PID | LOG_NDELAY, LOG_DAEMON);
+            g_syslog_open = true;
+        }
+        vsyslog(SYSLOG_LEVELS[level], fmt, ap);
+    }
     va_end(ap);
 }
 

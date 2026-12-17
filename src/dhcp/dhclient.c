@@ -555,9 +555,10 @@ dhcp_core_start(const char *interface, const char *lease_db,
 	openlog(getprogname(), LOG_PID | LOG_NDELAY, DHCPD_LOG_FACILITY);
 	setlogmask(LOG_UPTO(LOG_DEBUG));
 
-	/* Single log sink: the daemon's own logger writes to stderr (captured
-	   by journald); the core must not ALSO write stderr, or journald shows
-	   every core note twice (syslog + stderr). Log only via syslog. */
+	/* Single log sink: the daemon's logger writes to stderr only on a tty
+	   and to syslog otherwise; the core must not ALSO write stderr, or a
+	   captured stderr would duplicate every core note (syslog + stderr).
+	   Log only via syslog. */
 	log_perror = 0;
 
 	if ((ifi = calloc(1, sizeof(struct interface_info))) == NULL)
