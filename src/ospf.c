@@ -828,7 +828,8 @@ static void helper_stop(uint32_t adv_rid, const char *why)
 }
 
 /* Parse the TLV portion of a received Grace-LSA body and start helping. */
-static void helper_grace_from_lsa(uint32_t adv_rid, const uint8_t *tlv, size_t len)
+static void helper_grace_from_lsa(uint32_t adv_rid, uint16_t lsa_age,
+                                  const uint8_t *tlv, size_t len)
 {
     uint32_t grace = 0;
     size_t off = 0;
@@ -845,6 +846,11 @@ static void helper_grace_from_lsa(uint32_t adv_rid, const uint8_t *tlv, size_t l
         }
         off += l;
     }
+    /* A copy flooded long after the announced window is stale: helping it
+     * would hold LSAs for a restart that is over (and repeat every hour as
+     * the orphaned LSA ages out and is reflooded). */
+    if (grace == 0 || lsa_age >= grace)
+        return;
     helper_start(adv_rid, grace);
 }
 
@@ -955,7 +961,8 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
     /* RFC 3623: a Grace-LSA starts helper mode; any other fresh LSA from a
      * neighbor we are helping means it has restarted and re-originated. */
     if (grace_lsa)
-        helper_grace_from_lsa(adv_rid, lsapkt + sizeof(*h) + 4, body_len - 4);
+        helper_grace_from_lsa(adv_rid, ntohs(h->age), lsapkt + sizeof(*h) + 4,
+                              body_len - 4);
     else
         helper_stop(adv_rid, "restarting neighbor re-originated its LSAs");
     return true;
@@ -1172,9 +1179,16 @@ static int build_lsupdate(uint8_t *buf, size_t *outlen, bool self_only,
         memcpy(buf + off, &e->hdr, sizeof(e->hdr));
         if (e->body_len && e->body)
             memcpy(buf + off + sizeof(e->hdr), e->body, e->body_len);
-        /* refresh age/checksum fields in packet copy */
-        if (e->self)
-            ((ospf_lsa_hdr_t *)(buf + off))->age = htons(0);
+        /* Refresh age/checksum fields in the packet copy. A learned LSA's
+         * stored header age never advances, so flooding it verbatim would keep
+         * it young forever on every peer (an orphaned Grace-LSA would then be
+         * reinstalled each time a copy aged out, re-entering helper mode). */
+        {
+            uint32_t eff = e->self ? 0 : lsa_effective_age(e, time(NULL));
+            if (eff > OSPF_LSA_MAXAGE)
+                eff = OSPF_LSA_MAXAGE;
+            ((ospf_lsa_hdr_t *)(buf + off))->age = htons((uint16_t)eff);
+        }
         lsa_checksum(buf + off, l);
         off += l;
         nlsas++;
@@ -2527,7 +2541,15 @@ static void ospf_tick_locked(void)
                 memcpy(pkt + sizeof(*oh) + 4, &e->hdr, sizeof(e->hdr));
                 if (e->body_len && e->body)
                     memcpy(pkt + sizeof(*oh) + 4 + sizeof(e->hdr), e->body, e->body_len);
-                if (e->self) ((ospf_lsa_hdr_t *)(pkt + sizeof(*oh) + 4))->age = htons(0);
+                {
+                    /* Same as build_lsupdate: send the effective age, not the
+                     * frozen age stored when the LSA was installed. */
+                    uint32_t eff = e->self ? 0 : lsa_effective_age(e, now);
+                    if (eff > OSPF_LSA_MAXAGE)
+                        eff = OSPF_LSA_MAXAGE;
+                    ((ospf_lsa_hdr_t *)(pkt + sizeof(*oh) + 4))->age =
+                        htons((uint16_t)eff);
+                }
                 lsa_checksum(pkt + sizeof(*oh) + 4, l);
                 size_t plen = sizeof(*oh) + 4 + l;
                 oh->length = htons((uint16_t)plen);
