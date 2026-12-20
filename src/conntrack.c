@@ -304,6 +304,7 @@ struct hadc_conntrack {
     uint32_t compare_last_missing;
     uint32_t compare_last_extra;
     uint32_t compare_last_extra_pending;
+    uint32_t compare_last_removed;
     uint32_t compare_last_matched;
     uint32_t compare_last_gen;
     char compare_last_master[HADC_NODE_ID_MAX];
@@ -2459,15 +2460,22 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             bool recent_handoff = ct->slave_recent_master_handoff;
             uint32_t extra = 0;
             uint32_t extra_pending = 0;
+            uint32_t removed = 0;
             for (size_t i = 0; i < ct->n_shadow; i++) {
                 hadc_ct_shadow_ent_t *s = &ct->shadow[i];
                 if (!s->valid || s->seen_in_snapshot)
                     continue;
                 if (s->pending_del) {
-                    /* The master already deleted it; the entry is retained only
-                     * for the promotion grace window. Counting it as a
-                     * divergence makes the compare metric pure churn. */
-                    extra_pending++;
+                    if (recent_handoff) {
+                        /* A delete may race a handoff; keep the grace state so
+                         * a promotion can still install it. */
+                        extra_pending++;
+                        continue;
+                    }
+                    /* The master's complete snapshot confirms the removal, so
+                     * account for it as such instead of leaving it pending. */
+                    removed++;
+                    shadow_invalidate(ct, s);
                     continue;
                 }
                 extra++;
@@ -2515,6 +2523,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct->compare_last_missing = ct->compare_missing_on_slave;
             ct->compare_last_extra = ct->compare_extra_on_slave;
             ct->compare_last_extra_pending = extra_pending;
+            ct->compare_last_removed = removed;
             ct->compare_last_matched = ct->compare_matched;
             ct->compare_last_gen = ct->compare_gen;
             snprintf(ct->compare_last_master, sizeof(ct->compare_last_master), "%s", ct->compare_master);
@@ -2522,20 +2531,22 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
              * only a missing entry is worth an info line; the ctl caller gets
              * the full result as JSON. */
             if (ct->compare_last_missing) {
-                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u matched=%u",
+                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u removed=%u matched=%u",
                           ct->compare_last_master[0] ? ct->compare_last_master : "?",
                           (unsigned)ct->compare_last_gen,
                           (unsigned)ct->compare_last_missing,
                           (unsigned)ct->compare_last_extra,
                           (unsigned)ct->compare_last_extra_pending,
+                          (unsigned)ct->compare_last_removed,
                           (unsigned)ct->compare_last_matched);
             } else {
-                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u matched=%u",
+                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u removed=%u matched=%u",
                          ct->compare_last_master[0] ? ct->compare_last_master : "?",
                          (unsigned)ct->compare_last_gen,
                          (unsigned)ct->compare_last_missing,
                          (unsigned)ct->compare_last_extra,
                          (unsigned)ct->compare_last_extra_pending,
+                         (unsigned)ct->compare_last_removed,
                          (unsigned)ct->compare_last_matched);
             }
             ct->compare_requested = false;
@@ -3321,6 +3332,7 @@ char *hadc_conntrack_compare_json(const hadc_ctx_t *ctx)
         json_object_set_new(cmp, "missing_on_slave", json_integer((json_int_t)ct->compare_last_missing));
         json_object_set_new(cmp, "extra_on_slave", json_integer((json_int_t)ct->compare_last_extra));
         json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
+        json_object_set_new(cmp, "removed_on_slave", json_integer((json_int_t)ct->compare_last_removed));
         json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
         json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0));
     }
@@ -3378,6 +3390,7 @@ char *hadc_conntrack_status_json(const hadc_ctx_t *ctx)
             json_object_set_new(cmp, "missing_on_slave", json_integer((json_int_t)ct->compare_last_missing));
             json_object_set_new(cmp, "extra_on_slave", json_integer((json_int_t)ct->compare_last_extra));
             json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
+            json_object_set_new(cmp, "removed_on_slave", json_integer((json_int_t)ct->compare_last_removed));
             json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
             json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0));
         }

@@ -380,6 +380,80 @@ static void test_entry_wire_roundtrip(void) {
     TASSERT(wire_sport == htons(e.orig_sport), "v2 serializes ports in network order");
 }
 
+static void test_compare_accounts_pending_deletes(void) {
+    struct hadc_conntrack ct;
+    memset(&ct, 0, sizeof(ct));
+    if (ct_tables_ensure(&ct) != 0) { fprintf(stderr, "FAIL: ct_tables_ensure\n"); failures++; return; }
+    ct.role = HADC_ROLE_SLAVE;
+    hadc_ct_peer_t p;
+    memset(&p, 0, sizeof(p));
+    hadc_ct_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.len = htonl(0);
+
+    hadc_ct_entry_v1_t e;
+    memset(&e, 0, sizeof(e));
+    e.family = AF_INET; e.addr_len = 4; e.proto = IPPROTO_TCP;
+    inet_pton(AF_INET, "10.1.1.1", &e.orig_src);
+    inet_pton(AF_INET, "10.1.1.2", &e.orig_dst);
+    inet_pton(AF_INET, "10.1.1.2", &e.repl_src);
+    inet_pton(AF_INET, "8.8.8.8", &e.repl_dst);
+    e.orig_sport = htons(1111); e.orig_dport = htons(53);
+    e.repl_sport = htons(53); e.repl_dport = htons(2222);
+
+    stage_or_apply(&ct, &e, false);
+    hadc_ct_shadow_ent_t *s = shadow_find(&ct, &e);
+    TASSERT(s != NULL, "shadow entry staged");
+    if (!s) return;
+    s->pending_del = true;
+    s->deleted_ms = (uint64_t)hadc_now_ms();
+
+    h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
+    handle_frame(&ct, &p, &h, NULL);
+    h.type = HADC_CT_MSG_SNAPSHOT_END;
+    handle_frame(&ct, &p, &h, NULL);
+    TASSERT(ct.compare_last_removed == 1, "pending delete confirmed as removed");
+    TASSERT(ct.compare_last_extra_pending == 0, "confirmed removal is not pending");
+    TASSERT(shadow_find(&ct, &e) == NULL, "confirmed pending delete invalidated");
+
+    /* During a handoff the grace state is kept for promotion. */
+    stage_or_apply(&ct, &e, false);
+    s = shadow_find(&ct, &e);
+    TASSERT(s != NULL, "shadow entry restaged");
+    if (!s) return;
+    s->pending_del = true;
+    s->deleted_ms = (uint64_t)hadc_now_ms();
+    ct.slave_recent_master_handoff = true;
+    h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
+    handle_frame(&ct, &p, &h, NULL);
+    h.type = HADC_CT_MSG_SNAPSHOT_END;
+    handle_frame(&ct, &p, &h, NULL);
+    TASSERT(ct.compare_last_extra_pending == 1, "handoff keeps pending delete");
+    TASSERT(ct.compare_last_removed == 0, "handoff does not confirm removal");
+    TASSERT(shadow_find(&ct, &e) != NULL, "handoff retains pending state");
+
+    /* A master snapshot entry revives a pending delete instead of accounting
+     * for it as removed. */
+    stage_or_apply(&ct, &e, false);
+    s = shadow_find(&ct, &e);
+    TASSERT(s != NULL, "shadow entry restaged for revive");
+    if (!s) return;
+    s->pending_del = true;
+    s->deleted_ms = (uint64_t)hadc_now_ms();
+    h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
+    handle_frame(&ct, &p, &h, NULL);
+    h.type = HADC_CT_MSG_SNAPSHOT_ENTRY;
+    h.len = htonl(sizeof(e));
+    handle_frame(&ct, &p, &h, (const uint8_t *)&e);
+    h.type = HADC_CT_MSG_SNAPSHOT_END;
+    h.len = htonl(0);
+    handle_frame(&ct, &p, &h, NULL);
+    s = shadow_find(&ct, &e);
+    TASSERT(ct.compare_last_removed == 0, "revived entry not counted removed");
+    TASSERT(ct.compare_last_extra_pending == 0, "revived entry not pending");
+    TASSERT(s != NULL && !s->pending_del, "snapshot entry revives pending delete");
+}
+
 int main(void) {
     test_ct_entry_tuple_format();
     test_build_apply_msg_create_delete();
@@ -390,6 +464,7 @@ int main(void) {
     test_apply_pending_alloc_find();
     test_parse_ct_nat_and_expectation();
     test_classify_non_local();
+    test_compare_accounts_pending_deletes();
     if (failures) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
