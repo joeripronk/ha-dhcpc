@@ -318,13 +318,22 @@ bool executor_action_is_fatal(int action_rc, bool action_is_fatal)
  * primary (metric 0), so it is used only when that primary is gone. */
 #define HADC_BACKUP_ROUTE_METRIC 100
 
+/* A procfs scope is an interface name or a pseudo-interface ("all"/"default").
+ * Interface names may contain '.' (VLANs such as br-lan.300) but never '/';
+ * reject only path separators and exact "."/".." components. */
+static bool procfs_scope_ok(const char *name)
+{
+    return name && name[0] && !strchr(name, '/') &&
+        strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+}
+
 static void set_ipv6_disabled(const char *ifname, bool disable)
 {
     char path[128];
     FILE *f;
     const char want = disable ? '1' : '0';
 
-    if (!ifname[0] || strpbrk(ifname, "./"))
+    if (!procfs_scope_ok(ifname))
         return;
     snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/disable_ipv6", ifname);
     f = fopen(path, "r");
@@ -372,7 +381,7 @@ static bool read_rp_filter_value(const char *scope, char *out, size_t outlen)
 {
     char path[128];
     FILE *f;
-    if (!scope || !scope[0] || strpbrk(scope, "./"))
+    if (!procfs_scope_ok(scope))
         return false;
     snprintf(path, sizeof(path), "/proc/sys/net/ipv4/conf/%s/rp_filter", scope);
     f = fopen(path, "r");
@@ -415,7 +424,7 @@ static void set_rp_filter_value(const char *scope, const char *value)
 {
     char path[128];
     FILE *f;
-    if (!scope || strpbrk(scope, "./"))
+    if (!procfs_scope_ok(scope))
         return;
     snprintf(path, sizeof(path), "/proc/sys/net/ipv4/conf/%s/rp_filter", scope);
     f = fopen(path, "w");
@@ -1915,6 +1924,16 @@ static bool vip_neigh_collectable_ifindex(struct nl_cache *lcache, const char *i
     return true;
 }
 
+static int vip_neigh_cmp(const void *a, const void *b)
+{
+    const hadc_vip_neigh_t *x = a, *y = b;
+    int c = strcmp(x->ifname, y->ifname);
+    if (c) return c;
+    if (x->ip.s_addr != y->ip.s_addr)
+        return (ntohl(x->ip.s_addr) < ntohl(y->ip.s_addr)) ? -1 : 1;
+    return memcmp(x->mac, y->mac, HADC_MAC_LEN);
+}
+
 /* Collect resolved IPv4 neighbors on cluster/VIP interfaces (master-side). */
 int hadc_executor_collect_vip_neighs(hadc_ctx_t *ctx, bool force_push)
 {
@@ -1982,17 +2001,8 @@ int hadc_executor_collect_vip_neighs(hadc_ctx_t *ctx, bool force_push)
     }
 
     /* stable order for comparison/push */
-    if (n > 1) {
-        int cmp(const void *a, const void *b) {
-            const hadc_vip_neigh_t *x = a, *y = b;
-            int c = strcmp(x->ifname, y->ifname);
-            if (c) return c;
-            if (x->ip.s_addr != y->ip.s_addr)
-                return (ntohl(x->ip.s_addr) < ntohl(y->ip.s_addr)) ? -1 : 1;
-            return memcmp(x->mac, y->mac, HADC_MAC_LEN);
-        }
-        qsort(out, n, sizeof(out[0]), cmp);
-    }
+    if (n > 1)
+        qsort(out, n, sizeof(out[0]), vip_neigh_cmp);
 
     {
         bool changed = (n != ctx->n_vip_neighs) ||
@@ -3391,12 +3401,15 @@ static void demote_hold_signature(const hadc_desired_t *d, char *out, size_t out
     }
 }
 
+static unsigned g_nft_fail_count;
+
 static int nft_run(const char *cmd, const char *reason, bool enable)
 {
     int rc = system(cmd);
-    if (rc != 0 && enable)
+    if (rc != 0 && enable) {
+        g_nft_fail_count++;
         hadc_warn("executor: takeover nft failed (rc=%d, cmd=%s, reason=%s)", rc, cmd, reason);
-    else if (rc != 0)
+    } else if (rc != 0)
         hadc_dbg("executor: takeover nft cleanup rc=%d (cmd=%s, reason=%s)", rc, cmd, reason);
     return rc;
 }
@@ -3411,6 +3424,7 @@ static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired
     char sig_new[6144], sig_old[6144];
     char cmd[512], san[64];
     bool was_active, is_active;
+    unsigned fails_before = g_nft_fail_count;
 
     demote_hold_signature(desired, sig_new, sizeof(sig_new));
     /* Use what is actually installed, not the last committed desired state. */
@@ -3562,7 +3576,10 @@ static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired
                   "reason=%s)", m, desired->nat_bypass_notrack ? "on" : "off", reason);
     }
     g_nft_installed = *desired;
-    g_nft_valid = true;
+    /* Only record the state as installed when every nft command succeeded;
+     * otherwise the signature check would suppress the retry and the hold
+     * would run with partially installed scoping. */
+    g_nft_valid = (g_nft_fail_count == fails_before);
 }
 
 void hadc_executor_clear_slave_isolation(const char *ifname)

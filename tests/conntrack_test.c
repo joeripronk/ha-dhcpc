@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <arpa/inet.h>
 
 #include "ha-dhcpc/log.h"
@@ -304,10 +305,55 @@ static void test_classify_non_local(void) {
     TASSERT(!classify_non_local(&ct, &e, &reason), "local-only excluded");
 }
 
+static void test_entry_wire_roundtrip(void) {
+    hadc_ct_entry_v1_t e;
+    memset(&e, 0x5a, sizeof(e));
+    e.family = AF_INET; e.addr_len = 4; e.proto = IPPROTO_TCP; e.tcp_state = 7;
+    e.status = 0x12345678; e.timeout_s = 4242; e.mark = 0xdeadbeef; e.zone = 0x0102;
+    inet_pton(AF_INET, "10.0.0.1", &e.orig_src);
+    inet_pton(AF_INET, "10.0.0.2", &e.orig_dst);
+    e.orig_sport = htons(1111); e.orig_dport = htons(2222);
+    inet_pton(AF_INET, "192.168.1.1", &e.repl_src);
+    inet_pton(AF_INET, "192.168.1.2", &e.repl_dst);
+    e.repl_sport = htons(3333); e.repl_dport = htons(4444);
+    e.flags = 0x80; e.helper_id = 1; e.ct_kind = 1; e.rsv = 0;
+    inet_pton(AF_INET, "203.0.113.9", &e.nat_src_ip);
+    inet_pton(AF_INET, "198.51.100.9", &e.nat_dst_ip);
+    e.nat_src_port = htons(5555); e.nat_dst_port = htons(6666);
+    e.seqadj_orig_correction_pos = 0x01020304;
+    e.seqadj_orig_offset_before = -123456;
+    e.seqadj_orig_offset_after = 654321;
+    e.seqadj_repl_correction_pos = 0x0a0b0c0d;
+    e.seqadj_repl_offset_before = -777;
+    e.seqadj_repl_offset_after = 888;
+
+    uint8_t enc[sizeof(e)];
+    hadc_ct_entry_v1_t dec;
+
+    /* Legacy peers keep the exact in-memory layout. */
+    ct_entry_encode(enc, &e, false);
+    TASSERT(memcmp(enc, &e, sizeof(e)) == 0, "v1 encoding is the raw record");
+
+    /* v2 must round-trip every field through network order. */
+    ct_entry_encode(enc, &e, true);
+    ct_entry_decode(&dec, enc, true);
+    TASSERT(memcmp(&dec, &e, sizeof(e)) == 0, "v2 encode/decode roundtrip");
+
+    /* ... and the wire form of a multi-byte field is network order, checked
+     * independently of the decoder (endianness-independent assertion). */
+    uint32_t wire_status;
+    memcpy(&wire_status, enc + offsetof(hadc_ct_entry_v1_t, status), sizeof(wire_status));
+    TASSERT(wire_status == htonl(e.status), "v2 serializes status in network order");
+    uint16_t wire_sport;
+    memcpy(&wire_sport, enc + offsetof(hadc_ct_entry_v1_t, orig_sport), sizeof(wire_sport));
+    TASSERT(wire_sport == htons(e.orig_sport), "v2 serializes ports in network order");
+}
+
 int main(void) {
     test_ct_entry_tuple_format();
     test_build_apply_msg_create_delete();
     test_hdr_wire();
+    test_entry_wire_roundtrip();
     test_shadow_stage_prune_and_compact();
     test_shadow_eviction_when_full();
     test_apply_pending_alloc_find();

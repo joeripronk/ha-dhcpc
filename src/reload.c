@@ -54,6 +54,7 @@ static void restore_conf(hadc_ctx_t *ctx, const hadc_conf_t *prev)
     hadc_ospf_lock();
     hadc_cluster_lock();
     ctx->conf = *prev;
+    hadc_cluster_members_reloaded(ctx);
     hadc_cluster_unlock();
     hadc_ospf_unlock();
     hadc_log_set_level(ctx->conf.loglevel);
@@ -211,6 +212,9 @@ int hadc_conf_reload(hadc_ctx_t *ctx, const char *why)
     hadc_ospf_lock();    /* the OSPF thread reads conf.ospf.* every tick/packet */
     hadc_cluster_lock(); /* the heartbeat thread snapshots conf every tick     */
     ctx->conf = next;
+    /* members[] may have been reordered/resized; re-align peers[] by id while
+     * still holding the lock (peers[] is index-parallel to members[]). */
+    hadc_cluster_members_reloaded(ctx);
     hadc_cluster_unlock();
     hadc_ospf_unlock();
     hadc_log_set_level(ctx->conf.loglevel);

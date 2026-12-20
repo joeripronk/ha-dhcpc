@@ -28,6 +28,7 @@
 #include "internal.h"
 
 static char g_ctl_path[HADC_PATH_MAX]; /* where ctl_fd is bound (rebind check) */
+static int g_ctl_idle_fd = -1;          /* reserved fd to drain accepts on EMFILE */
 
 /* A conntrack compare is driven by the conntrack worker; polling for its
  * result must not block the epoll loop. The accepted fd stays open and the
@@ -384,11 +385,23 @@ static void ctl_ready(hadc_ctx_t *ctx, int fd)
      * blocks this epoll callback and stalls the whole main loop. */
     int c = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (c < 0) {
+        if (errno == EMFILE || errno == ENFILE) {
+            /* fd exhaustion: the level-triggered listener would otherwise spin
+             * at 100% CPU. Drain one pending connection through the reserved
+             * idle fd, then reserve a new one. */
+            if (g_ctl_idle_fd >= 0) {
+                close(g_ctl_idle_fd);
+                int t = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+                if (t >= 0)
+                    close(t);
+                g_ctl_idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            }
+            return;
+        }
         /* Deregister here as well: on a plain EPOLLIN the main loop would not
          * do it, leaving a stale g_fds entry that could match a reused fd.
          * hadc_ctl_step() recreates the listener after a short delay. */
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR &&
-            errno != EMFILE && errno != ENFILE) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             hadc_warn("ctl: listener fd %d unusable: %s", fd, strerror(errno));
             hadc_loop_del(ctx, fd);
             close(fd);
@@ -482,6 +495,8 @@ int hadc_ctl_init(hadc_ctx_t *ctx)
     }
     listen(ctx->ctl_fd, 8);
     hadc_loop_add(ctx, ctx->ctl_fd, ctl_ready, HADC_FD_ERR_DROP);
+    if (g_ctl_idle_fd < 0)
+        g_ctl_idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     snprintf(g_ctl_path, sizeof(g_ctl_path), "%s", addr.sun_path);
     hadc_info("ctl: listening on %s", ctx->conf.ctl_socket);
     return 0;
@@ -547,6 +562,8 @@ int hadc_ctl_rebind(hadc_ctx_t *ctx)
         unlink(addr.sun_path);
         return -1;
     }
+    if (g_ctl_idle_fd < 0)
+        g_ctl_idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     int old = ctx->ctl_fd;
     ctx->ctl_fd = fd;
     if (old >= 0) {

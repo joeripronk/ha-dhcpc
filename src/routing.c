@@ -567,8 +567,13 @@ static void apply_learned_routes(hadc_ctx_t *ctx)
     hadc_ospf_learned_route_t learned[HADC_ROUTING_MAX_INSTALLED];
     size_t nlearn = hadc_ospf_learned_routes(ctx, learned, HADC_ROUTING_MAX_INSTALLED);
 
-    if (nlearn > 0 && getifaddrs(&ifas) != 0)
-        ifas = NULL;
+    if (nlearn > 0 && getifaddrs(&ifas) != 0) {
+        /* Cannot resolve fabric reachability: keep the existing learned routes
+         * instead of treating every nexthop as unreachable and withdrawing
+         * them on a transient failure. The next reconcile retries. */
+        hadc_warn("routing: getifaddrs failed (%s); keeping learned routes", strerror(errno));
+        return;
+    }
 
     hadc_local_net_t *local_nets = NULL;
     size_t n_local_nets = ifas ? collect_local_nets(ifas, &local_nets) : 0;

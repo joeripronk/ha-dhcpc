@@ -128,6 +128,7 @@ static int persist_write_file(const char *path, const char *json)
     if (fwrite(json, 1, len, f) != len) {
         hadc_err("persist: write %s failed: %s", tmp, strerror(errno));
         fclose(f);
+        unlink(tmp);
         return -1;
     }
     if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
@@ -143,6 +144,7 @@ static int persist_write_file(const char *path, const char *json)
     }
     if (rename(tmp, path) != 0) {
         hadc_err("persist: rename to %s: %s", path, strerror(errno));
+        unlink(tmp);
         return -1;
     }
     /* Fsync the directory too, otherwise a crash can lose the rename even

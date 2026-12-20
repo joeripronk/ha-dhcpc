@@ -62,6 +62,7 @@ typedef struct {
     uint64_t ts_ms;                      /* sender's CLOCK_REALTIME ms at send time */
     char role[16];                       /* sender's own role: master|slave|unknown */
     uint64_t graceful_restart_until_ms;  /* global no-master-switch deadline (realtime ms) */
+    bool graceful_present;               /* the message carried the field explicitly */
     bool steered;                        /* takeover_ack only: the acking node has its steering routes installed */
     /* heartbeat only: sender's seen-nodes view (bit i = it heard member i,
      * including itself); seen_bits_known false when the frame carried none */
@@ -167,6 +168,12 @@ void hadc_cluster_hb_stop(hadc_ctx_t *ctx);
 void hadc_cluster_selfpipe_ready(hadc_ctx_t *ctx);
 void hadc_cluster_lock(void);   /* guards the fields the heartbeat thread touches */
 void hadc_cluster_unlock(void);
+
+/* Re-align the index-parallel peers[] table with conf.members[] after a
+ * reload reordered/added/removed members. Peers are keyed by id, so liveness
+ * and per-peer state follow their member instead of the old index. The caller
+ * must hold hadc_cluster_lock(). */
+void hadc_cluster_members_reloaded(hadc_ctx_t *ctx);
 
 /* Graceful handoff for shutdown: hands the master role to the best live peer
  * when one exists and returns 1; returns 0 (and leaves service intact) when

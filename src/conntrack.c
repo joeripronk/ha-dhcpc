@@ -144,6 +144,7 @@ typedef struct {
     bool hello_sent;
     bool hello_ok;
     bool accepted; /* slave accepted inbound from master */
+    bool wire_v2;  /* peer negotiated network-order entry records */
     bool snapshot_active;
     bool peer_is_master;
     uint32_t tx_seq;
@@ -209,6 +210,8 @@ struct hadc_conntrack {
     bool running;
     int wakefd;
     int listen_fd;
+    uint16_t listen_port;      /* port/address the listener is actually bound to */
+    struct in_addr listen_addr;
     int rtnl_fd; /* NETLINK_ROUTE addr monitor/dump for IPv4 local+VIP discovery */
     int ctnl_fd; /* NFNETLINK conntrack dump/events (raw, best-effort) */
     bool ctnl_subscribed;
@@ -376,6 +379,7 @@ static void close_peer(hadc_ct_peer_t *p)
     p->hello_sent = false;
     p->hello_ok = false;
     p->accepted = false;
+    p->wire_v2 = false;
     p->snapshot_active = false;
     p->rxlen = 0;
     p->rxhead = 0;
@@ -953,7 +957,7 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
             (void)exp_mask;
         }
         if(exp_timeout) out->timeout_s = ntohl(nla_get_u32(exp_timeout));
-        if(exp_zone) out->zone = ntohl(nla_get_u32(exp_zone));
+        if(exp_zone) out->zone = ntohs(nla_get_u16(exp_zone));
         if(exp_class) out->helper_id = (uint8_t)nla_get_u32(exp_class); /* best-effort */
         if(exp_flags) { uint32_t ef = ntohl(nla_get_u32(exp_flags)); if(ef) out->flags |= 2; }
         out->flags |= 2; /* expectations are related/helper traffic */
@@ -974,7 +978,7 @@ static bool parse_ct_entry_v4(const struct nlmsghdr *nh, hadc_ct_entry_v1_t *out
     if(st) out->status=ntohl(nla_get_u32(st));
     if(to) out->timeout_s=ntohl(nla_get_u32(to));
     if(mk) out->mark=ntohl(nla_get_u32(mk));
-    if(zn) out->zone=ntohl(nla_get_u32(zn));
+    if(zn) out->zone=ntohs(nla_get_u16(zn));
     if(pi){
         ct_attr_map_t pim = ct_attr_map(HADC_NLA_DATA(pi), HADC_NLA_DATALEN(pi));
         struct nlattr *tcp=pim.by_type[CTA_PROTOINFO_TCP];
@@ -1992,8 +1996,14 @@ static int ensure_listen(struct hadc_conntrack *ct)
 {
     if (!ct->enabled || ct->self_sync.s_addr == 0 || ct->port == 0)
         return -1;
-    if (ct->listen_fd >= 0)
-        return 0;
+    if (ct->listen_fd >= 0) {
+        if (ct->listen_port == ct->port && ct->listen_addr.s_addr == ct->self_sync.s_addr)
+            return 0;
+        /* Reloaded port/address: rebind (runs in the worker, before the poll
+         * set is rebuilt, so no stale fd is registered). */
+        close(ct->listen_fd);
+        ct->listen_fd = -1;
+    }
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -1;
@@ -2005,6 +2015,8 @@ static int ensure_listen(struct hadc_conntrack *ct)
         return -1;
     }
     ct->listen_fd = fd;
+    ct->listen_port = ct->port;
+    ct->listen_addr = ct->self_sync;
     {
         char abuf[INET_ADDRSTRLEN];
         hadc_info("conntrack: listening on %s:%u", hadc_ipv4_format(ct->self_sync, abuf, sizeof(abuf)), (unsigned)ct->port);
@@ -2117,9 +2129,76 @@ static void peer_flush_tx(struct hadc_conntrack *ct, hadc_ct_peer_t *p)
     }
 }
 
+/* The entry record mixes host-order fields with network-order addresses and
+ * ports, so a raw memcpy only works when every node shares a byte order.
+ * Peers negotiate "entry_ver": 2 in the HELLO handshake; then every
+ * multi-byte field is serialized in network order. Peers that do not
+ * advertise it keep the legacy raw layout, so mixed-version clusters still
+ * interoperate. */
+static void ct_entry_encode(uint8_t *dst, const hadc_ct_entry_v1_t *e, bool v2)
+{
+    hadc_ct_entry_v1_t t = *e;
+    if (v2) {
+        t.status = htonl(t.status);
+        t.timeout_s = htonl(t.timeout_s);
+        t.mark = htonl(t.mark);
+        t.zone = htonl(t.zone);
+        t.orig_src = htonl(t.orig_src);
+        t.orig_dst = htonl(t.orig_dst);
+        t.orig_sport = htons(t.orig_sport);
+        t.orig_dport = htons(t.orig_dport);
+        t.repl_src = htonl(t.repl_src);
+        t.repl_dst = htonl(t.repl_dst);
+        t.repl_sport = htons(t.repl_sport);
+        t.repl_dport = htons(t.repl_dport);
+        t.nat_src_ip = htonl(t.nat_src_ip);
+        t.nat_dst_ip = htonl(t.nat_dst_ip);
+        t.nat_src_port = htons(t.nat_src_port);
+        t.nat_dst_port = htons(t.nat_dst_port);
+        t.seqadj_orig_correction_pos = htonl(t.seqadj_orig_correction_pos);
+        t.seqadj_orig_offset_before = (int32_t)htonl((uint32_t)t.seqadj_orig_offset_before);
+        t.seqadj_orig_offset_after = (int32_t)htonl((uint32_t)t.seqadj_orig_offset_after);
+        t.seqadj_repl_correction_pos = htonl(t.seqadj_repl_correction_pos);
+        t.seqadj_repl_offset_before = (int32_t)htonl((uint32_t)t.seqadj_repl_offset_before);
+        t.seqadj_repl_offset_after = (int32_t)htonl((uint32_t)t.seqadj_repl_offset_after);
+    }
+    memcpy(dst, &t, sizeof(t));
+}
+
+static void ct_entry_decode(hadc_ct_entry_v1_t *out, const uint8_t *src, bool v2)
+{
+    memcpy(out, src, sizeof(*out));
+    if (!v2)
+        return;
+    out->status = ntohl(out->status);
+    out->timeout_s = ntohl(out->timeout_s);
+    out->mark = ntohl(out->mark);
+    out->zone = ntohl(out->zone);
+    out->orig_src = ntohl(out->orig_src);
+    out->orig_dst = ntohl(out->orig_dst);
+    out->orig_sport = ntohs(out->orig_sport);
+    out->orig_dport = ntohs(out->orig_dport);
+    out->repl_src = ntohl(out->repl_src);
+    out->repl_dst = ntohl(out->repl_dst);
+    out->repl_sport = ntohs(out->repl_sport);
+    out->repl_dport = ntohs(out->repl_dport);
+    out->nat_src_ip = ntohl(out->nat_src_ip);
+    out->nat_dst_ip = ntohl(out->nat_dst_ip);
+    out->nat_src_port = ntohs(out->nat_src_port);
+    out->nat_dst_port = ntohs(out->nat_dst_port);
+    out->seqadj_orig_correction_pos = ntohl(out->seqadj_orig_correction_pos);
+    out->seqadj_orig_offset_before = (int32_t)ntohl((uint32_t)out->seqadj_orig_offset_before);
+    out->seqadj_orig_offset_after = (int32_t)ntohl((uint32_t)out->seqadj_orig_offset_after);
+    out->seqadj_repl_correction_pos = ntohl(out->seqadj_repl_correction_pos);
+    out->seqadj_repl_offset_before = (int32_t)ntohl((uint32_t)out->seqadj_repl_offset_before);
+    out->seqadj_repl_offset_after = (int32_t)ntohl((uint32_t)out->seqadj_repl_offset_after);
+}
+
 static int queue_entry(struct hadc_conntrack *ct, hadc_ct_peer_t *p, uint8_t type, const hadc_ct_entry_v1_t *e)
 {
-    return txq_push(ct, p, type, 0, e, (uint32_t)sizeof(*e));
+    uint8_t buf[sizeof(*e)];
+    ct_entry_encode(buf, e, p->wire_v2);
+    return txq_push(ct, p, type, 0, buf, (uint32_t)sizeof(buf));
 }
 
 static int send_json_msg(struct hadc_conntrack *ct, hadc_ct_peer_t *p, uint8_t type, uint16_t flags, json_t *obj)
@@ -2183,12 +2262,13 @@ static void send_hello(struct hadc_conntrack *ct, hadc_ct_peer_t *p)
         int pr = peer_flush_partial(ct, p);
         if (pr <= 0) { if (pr < 0) close_peer(p); return; }
     }
-    json_t *o = json_pack("{s:s,s:s,s:i,s:b,s:b,s:i}", "node", ct->self,
+    json_t *o = json_pack("{s:s,s:s,s:i,s:b,s:b,s:i,s:i}", "node", ct->self,
                               "role", hadc_role_name(ct->role),
                           "gen", (int)ct->generation,
                           "snapshot", ct->snapshot_on_connect,
                           "ipv4_only", true,
-                          "ver", HADC_CT_VER);
+                          "ver", HADC_CT_VER,
+                          "entry_ver", 2);
     int rc = send_json_msg(ct, p, HADC_CT_MSG_HELLO, 0, o);
     if (rc > 0)
         p->hello_sent = true;
@@ -2263,12 +2343,15 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             if (jo) {
                 const char *pr = json_string_value(json_object_get(jo, "role"));
                 p->peer_is_master = pr && strcmp(pr, "master") == 0;
+                json_t *ev = json_object_get(jo, "entry_ver");
+                if (ev && json_is_integer(ev) && json_integer_value(ev) >= 2)
+                    p->wire_v2 = true;
                 json_decref(jo);
             }
         }
-        json_t *o = json_pack("{s:s,s:s,s:i,s:s}", "node", ct->self,
+        json_t *o = json_pack("{s:s,s:s,s:i,s:s,s:i}", "node", ct->self,
                           "role", hadc_role_name(ct->role),
-                              "gen", (int)ct->generation, "ack", "ok");
+                              "gen", (int)ct->generation, "ack", "ok", "entry_ver", 2);
         (void)send_json_msg(ct, p, HADC_CT_MSG_HELLO_ACK, 0, o);
         if (ct->role == HADC_ROLE_SLAVE && ct->snapshot_on_connect)
             (void)send_json_msg(ct, p, HADC_CT_MSG_RESYNC_REQ, HADC_CT_F_RESYNC, json_object());
@@ -2281,6 +2364,9 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             if (jo) {
                 const char *pr = json_string_value(json_object_get(jo, "role"));
                 p->peer_is_master = pr && strcmp(pr, "master") == 0;
+                json_t *ev = json_object_get(jo, "entry_ver");
+                if (ev && json_is_integer(ev) && json_integer_value(ev) >= 2)
+                    p->wire_v2 = true;
                 json_decref(jo);
             }
         }
@@ -2350,7 +2436,9 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                             hadc_ct_peer_t *mp = &ct->peers[pi];
                             if (!mp->connected || !mp->hello_ok || !mp->peer_is_master)
                                 continue;
-                            int rc = send_frame(ct, mp, HADC_CT_MSG_UPSERT, 0, &s->e, sizeof(s->e));
+                            uint8_t wbuf[sizeof(s->e)];
+                            ct_entry_encode(wbuf, &s->e, mp->wire_v2);
+                            int rc = send_frame(ct, mp, HADC_CT_MSG_UPSERT, 0, wbuf, sizeof(wbuf));
                             if (rc >= 0)
                                 reported = true;
                         }
@@ -2408,6 +2496,11 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
     if ((h->type == HADC_CT_MSG_SNAPSHOT_ENTRY || h->type == HADC_CT_MSG_UPSERT || h->type == HADC_CT_MSG_DELETE) &&
         ntohl(h->len) >= sizeof(hadc_ct_entry_v1_t)) {
         const hadc_ct_entry_v1_t *e = (const hadc_ct_entry_v1_t *)payload;
+        hadc_ct_entry_v1_t decoded;
+        if (p->wire_v2) {
+            ct_entry_decode(&decoded, payload, true);
+            e = &decoded;
+        }
         ct_debug_entry(ct, "rx", e);
         const char *reason = NULL;
         bool del = (h->type == HADC_CT_MSG_DELETE) || (e->flags & 8);
@@ -2820,6 +2913,16 @@ static void *conntrack_thread_main(void *arg)
             for (size_t i = 0; i < ct->n_peers; i++) {
                 hadc_ct_peer_t *p = &ct->peers[i];
                 if (!p->connected || !p->snapshot_active) continue;
+                if (p->need_resync) {
+                    /* Entries were dropped while queuing this snapshot (tx
+                     * queue full): abort it instead of sending END, or the
+                     * slave would prune live entries missing from the
+                     * incomplete snapshot. need_resync starts a fresh dump. */
+                    (void)send_json_msg(ct, p, HADC_CT_MSG_ERROR, HADC_CT_F_SNAPSHOT, json_object());
+                    p->snapshot_active = false;
+                    ct->st.resync_count++;
+                    continue;
+                }
                 if (p->txq_count > 0 || p->tx_partial_len > 0) continue;
                 int rc = send_json_msg(ct, p, HADC_CT_MSG_SNAPSHOT_END, HADC_CT_F_SNAPSHOT,
                                        json_pack("{s:i}", "gen", (int)ct->generation));

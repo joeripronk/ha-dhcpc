@@ -960,8 +960,10 @@ static void load_msg_fields(hadc_ctx_t *ctx, json_t *m, hadc_msg_t *out)
     if ((s = json_string_value(json_object_get(m, "role"))))
         snprintf(out->role, sizeof(out->role), "%s", s);
     v = json_object_get(m, "graceful_restart_until_ms");
-    if (v && json_is_integer(v))
+    if (v && json_is_integer(v)) {
         out->graceful_restart_until_ms = (uint64_t)json_integer_value(v);
+        out->graceful_present = true;
+    }
     v = json_object_get(m, "steered");
     if (v && json_is_boolean(v))
         out->steered = json_is_true(v);
@@ -983,6 +985,33 @@ static void peer_touch(hadc_ctx_t *ctx, const char *id)
         }
     }
     HB_UNLOCK(ctx);
+}
+
+/* peers[] is index-aligned with conf.members[]. After a reload the member
+ * table may be reordered or resized, so remap each peer onto its member by id
+ * and drop peers of removed members; otherwise a peer inherits another
+ * member's liveness and a dead master can look alive (or vice versa) until the
+ * next heartbeat. Caller holds hb_lock (reload holds it via
+ * hadc_cluster_lock()). */
+void hadc_cluster_members_reloaded(hadc_ctx_t *ctx)
+{
+    hadc_peer_t old[HADC_MEMBERS_MAX];
+    size_t n_old = ctx->n_peers;
+    if (n_old > HADC_MEMBERS_MAX)
+        n_old = HADC_MEMBERS_MAX;
+    memcpy(old, ctx->peers, sizeof(old));
+    memset(ctx->peers, 0, sizeof(ctx->peers));
+    for (size_t i = 0; i < ctx->conf.n_members; i++) {
+        for (size_t j = 0; j < n_old; j++) {
+            if (old[j].id[0] && !strcmp(old[j].id, ctx->conf.members[i].id)) {
+                ctx->peers[i] = old[j];
+                break;
+            }
+        }
+        snprintf(ctx->peers[i].id, HADC_NODE_ID_MAX, "%s", ctx->conf.members[i].id);
+        ctx->peers[i].sync_address = ctx->conf.members[i].sync_address;
+    }
+    ctx->n_peers = ctx->conf.n_members;
 }
 
 /* ---- shared-config sync (plan §6): the master's copy is authoritative ---- */
@@ -1265,7 +1294,8 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
      * from JSON messages that carry the field explicitly. A window we discarded
      * at the startup gate is not adopted back (the announcing master may still
      * hold the window we announced before restarting). */
-    if (m && msg.graceful_restart_until_ms != ctx->graceful_restart_until_ms &&
+    if (m && msg.graceful_present &&
+        msg.graceful_restart_until_ms != ctx->graceful_restart_until_ms &&
         msg.graceful_restart_until_ms != ctx->graceful_ignored_until_ms &&
         strcmp(msg.origin, ctx->conf.self)) {
         bool from_master = msg.master_id[0] && !strcmp(msg.origin, msg.master_id);
@@ -1386,7 +1416,8 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
     } else if (!strcmp(msg.type, HADC_MSG_GRACEFUL)) {
         /* state adopted above */
     } else if (!strcmp(msg.type, HADC_MSG_CTL_PROMOTE)) {
-        if (ctx->role == HADC_ROLE_MASTER && msg.new_master[0]) {
+        if (ctx->role == HADC_ROLE_MASTER && msg.new_master[0] &&
+            member_by_id(ctx, msg.new_master)) {
             hadc_info("cluster: ctl_promote from %s requests master %s", msg.origin, msg.new_master);
             hadc_cluster_promote(ctx, msg.new_master);
         } else {
@@ -1406,7 +1437,8 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
             if (!unchanged)
                 hadc_info("cluster: role_change from %s ignored (graceful restart active)",
                           msg.origin);
-        } else if (msg.new_master[0] && !unchanged) {
+        } else if (msg.new_master[0] && !unchanged &&
+                   (member_by_id(ctx, msg.new_master) || !strcmp(msg.new_master, ctx->conf.self))) {
             age_peers(ctx);
             const hadc_member_t *claim = member_by_id(ctx, msg.new_master);
             bool ours = !strcmp(msg.new_master, ctx->conf.self);
@@ -2198,6 +2230,10 @@ int hadc_cluster_promote(hadc_ctx_t *ctx, const char *new_master_id)
 {
     const char *target = (new_master_id && *new_master_id) ? new_master_id : ctx->conf.self;
     bool handoff = strcmp(target, ctx->conf.self) != 0;
+    if (handoff && !member_by_id(ctx, target)) {
+        hadc_warn("cluster: promote(%s) refused: no such cluster member", target);
+        return -1;
+    }
 
     if (!strcmp(ctx->conf.designated_master, target) &&
         ((handoff && (ctx->role == HADC_ROLE_SLAVE || ctx->role == HADC_ROLE_DEMOTING)) ||

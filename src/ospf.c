@@ -287,9 +287,6 @@ static void send_grace_lsa(uint32_t grace_s, uint8_t reason);
 
 static void refresh_ifaces(const hadc_ctx_t *ctx)
 {
-    /* The local fabric can change here (addresses, mask, up state); cached
-     * SPF results and cached LSA indexes depend on it. */
-    ospf_topo_bump();
     struct ifaddrs *ifas = NULL, *ifa;
     ospf_if_t prev[OSPF_MAX_IFACES];
     size_t n_prev = g_ospf.n_ifaces;
@@ -328,31 +325,63 @@ static void refresh_ifaces(const hadc_ctx_t *ctx)
             g_ospf.n_ifaces++;
     }
 
-    if (g_ospf.n_ifaces == 0)
+    if (g_ospf.n_ifaces == 0) {
+        /* All interfaces gone: the fabric changed if we had any before. */
+        if (n_prev)
+            ospf_topo_bump();
         return;
-    if (getifaddrs(&ifas) != 0)
-        return;
-
-    for (size_t i = 0; i < g_ospf.n_ifaces; i++) {
-        ospf_if_t *oi = &g_ospf.ifaces[i];
-        oi->up = false;
-        oi->addr.s_addr = 0;
-        oi->mask.s_addr = 0;
-        oi->network.s_addr = 0;
-        for (ifa = ifas; ifa; ifa = ifa->ifa_next) {
-            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
-                continue;
-            if (strcmp(ifa->ifa_name, oi->name) != 0)
-                continue;
-            oi->addr = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
-            if (ifa->ifa_netmask)
-                oi->mask = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr;
-            oi->up = true;
-            oi->network.s_addr = oi->addr.s_addr & oi->mask.s_addr;
-            break;
-        }
     }
-    freeifaddrs(ifas);
+    if (getifaddrs(&ifas) != 0) {
+        /* Cannot refresh addresses: keep the previous facts for interfaces we
+         * still track instead of pretending they all went down. */
+        for (size_t i = 0; i < g_ospf.n_ifaces; i++) {
+            for (size_t j = 0; j < n_prev; j++) {
+                if (!strcmp(prev[j].name, g_ospf.ifaces[i].name)) {
+                    g_ospf.ifaces[i].up = prev[j].up;
+                    g_ospf.ifaces[i].addr = prev[j].addr;
+                    g_ospf.ifaces[i].mask = prev[j].mask;
+                    g_ospf.ifaces[i].network = prev[j].network;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < g_ospf.n_ifaces; i++) {
+            ospf_if_t *oi = &g_ospf.ifaces[i];
+            oi->up = false;
+            oi->addr.s_addr = 0;
+            oi->mask.s_addr = 0;
+            oi->network.s_addr = 0;
+            for (ifa = ifas; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+                    continue;
+                if (strcmp(ifa->ifa_name, oi->name) != 0)
+                    continue;
+                oi->addr = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+                if (ifa->ifa_netmask)
+                    oi->mask = ((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr;
+                oi->up = true;
+                oi->network.s_addr = oi->addr.s_addr & oi->mask.s_addr;
+                break;
+            }
+        }
+        freeifaddrs(ifas);
+    }
+
+    /* The local fabric can change here (addresses, mask, up state); cached
+     * SPF results and cached LSA indexes depend on it. Bump only on an actual
+     * change: an unconditional bump every refresh tick would force a full
+     * Dijkstra and LSA rescan every few seconds for nothing. */
+    bool changed = g_ospf.n_ifaces != n_prev;
+    for (size_t i = 0; !changed && i < g_ospf.n_ifaces; i++)
+        changed = strcmp(prev[i].name, g_ospf.ifaces[i].name) != 0 ||
+            prev[i].ifindex != g_ospf.ifaces[i].ifindex ||
+            prev[i].up != g_ospf.ifaces[i].up ||
+            prev[i].addr.s_addr != g_ospf.ifaces[i].addr.s_addr ||
+            prev[i].mask.s_addr != g_ospf.ifaces[i].mask.s_addr ||
+            prev[i].network.s_addr != g_ospf.ifaces[i].network.s_addr;
+    if (changed)
+        ospf_topo_bump();
 }
 
 static int join_multicast(int fd, unsigned ifindex)

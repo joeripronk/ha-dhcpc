@@ -165,6 +165,9 @@ typedef struct {
     size_t pending_items;
     size_t pending_bytes;
     uint8_t out[HFS_MAX_FRAME + sizeof(hfs_hdr_t)];
+    uint8_t *out_ext;      /* grow-only buffer for frames larger than out[] */
+    size_t out_ext_cap;
+    uint8_t *out_buf;      /* out or out_ext, whichever holds the staged frame */
     size_t out_len;
     size_t out_off;
     bool out_active;
@@ -250,23 +253,6 @@ static bool is_configured_peer(const hadc_ctx_t *ctx, struct in_addr addr)
     return false;
 }
 
-static int mkdir_p(const char *path)
-{
-    char tmp[HADC_PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/')
-            continue;
-        *p = '\0';
-        if (mkdir(tmp, 0755) < 0 && errno != EEXIST)
-            return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0755) < 0 && errno != EEXIST)
-        return -1;
-    return 0;
-}
-
 /* Only paths rooted in the config may be written or removed by a peer. */
 static bool path_allowed(const hadc_ctx_t *ctx, const char *path)
 {
@@ -286,6 +272,70 @@ static bool path_allowed(const hadc_ctx_t *ctx, const char *path)
             return true;
     }
     return false;
+}
+
+/* Open the directory containing `target` inside one of the configured sync
+ * roots, creating missing components without following symlinks below the
+ * root. The lexical path_allowed() check cannot stop a symlinked directory
+ * from redirecting a peer write outside the tree; walking with
+ * openat(O_NOFOLLOW) can. On success returns the directory fd and stores the
+ * final component in `name`; the caller closes it. */
+static int open_target_dir(const hadc_ctx_t *ctx, const char *target,
+                           char *name, size_t namesz)
+{
+    char dir[HADC_PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", target);
+    char *slash = strrchr(dir, '/');
+    if (!slash || !slash[1] || strlen(slash + 1) >= namesz)
+        return -1;
+    snprintf(name, namesz, "%s", slash + 1);
+    *slash = '\0';
+    if (!dir[0])
+        snprintf(dir, sizeof(dir), "/");
+
+    for (size_t i = 0; i < ctx->conf.filesync.n_paths; i++) {
+        const char *root = ctx->conf.filesync.paths[i];
+        size_t rl = strlen(root);
+        while (rl > 1 && root[rl - 1] == '/')
+            rl--;
+        if (rl == 0 || strncmp(dir, root, rl) != 0)
+            continue;
+        if (dir[rl] != '\0' && dir[rl] != '/')
+            continue;
+        int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        const char *rel = dir + rl;
+        while (*rel == '/')
+            rel++;
+        while (*rel && fd >= 0) {
+            const char *e = strchr(rel, '/');
+            size_t clen = e ? (size_t)(e - rel) : strlen(rel);
+            if (clen == 0) {
+                rel = e ? e + 1 : rel + clen;
+                continue;
+            }
+            char comp[256];
+            if (clen >= sizeof(comp)) {
+                close(fd);
+                fd = -1;
+                break;
+            }
+            memcpy(comp, rel, clen);
+            comp[clen] = '\0';
+            int nfd = openat(fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (nfd < 0 && errno == ENOENT) {
+                if (mkdirat(fd, comp, 0755) == 0 || errno == EEXIST)
+                    nfd = openat(fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            }
+            close(fd);
+            fd = nfd;
+            rel = e ? e + 1 : rel + clen;
+        }
+        if (fd >= 0)
+            return fd;
+    }
+    return -1;
 }
 
 /* Content-only comparison: a difference here requires a full file transfer.
@@ -398,7 +448,11 @@ static bool stat_meta(const char *path, hfs_meta_t *m,
             after.st_mode == before.st_mode &&
             after.st_uid == before.st_uid &&
             after.st_gid == before.st_gid;
-        if (!stable && attempt < 2) {
+        if (!stable) {
+            /* The file changed while being read: the bytes in `data` and the
+             * attributes in `after` (notably st_size) describe different
+             * versions, so hashing after.st_size could read past the buffer.
+             * Give up this pass; the next scan retries. */
             free(data);
             continue;
         }
@@ -514,18 +568,32 @@ static bool json_to_meta(json_t *o, hfs_meta_t *m)
 
 /* ---------- buffered, nonblocking writes with per-path dedupe ---------- */
 
-static void fs_stage_frame(fs_conn_t *c, uint8_t type, const void *payload, uint32_t len)
+static bool fs_stage_frame(fs_conn_t *c, uint8_t type, const void *payload, uint32_t len)
 {
     size_t total = sizeof(hfs_hdr_t) + len;
-    if (total > sizeof(c->out))
-        return;
+    uint8_t *dst = c->out;
+    if (total > sizeof(c->out)) {
+        /* A full VIEW of long paths can exceed the per-slot inline buffer.
+         * Grow an extension instead of silently dropping the frame (which
+         * would send zero bytes and then close the connection forever). */
+        if (c->out_ext_cap < total) {
+            uint8_t *p = realloc(c->out_ext, total);
+            if (!p)
+                return false;
+            c->out_ext = p;
+            c->out_ext_cap = total;
+        }
+        dst = c->out_ext;
+    }
     hfs_hdr_t h = { .magic = HFS_MAGIC, .type = type, .len = len };
-    memcpy(c->out, &h, sizeof(h));
+    memcpy(dst, &h, sizeof(h));
     if (len)
-        memcpy(c->out + sizeof(h), payload, len);
+        memcpy(dst + sizeof(h), payload, len);
+    c->out_buf = dst;
     c->out_len = total;
     c->out_off = 0;
     c->out_active = true;
+    return true;
 }
 
 /* Queue an update. A previous pending update for the same path is dropped,
@@ -626,10 +694,16 @@ static bool fs_stage(fs_conn_t *c)
     hfs_update_t *u = c->cur;
     char *meta = NULL;
     if (u->kind == HFS_UP_VIEW) {
-        fs_stage_frame(c, HFS_VIEW, u->data, (uint32_t)u->len);
+        uint32_t ulen = (uint32_t)u->len;
+        bool staged = fs_stage_frame(c, HFS_VIEW, u->data, ulen);
         c->cur = NULL;
         free(u->data);
         free(u);
+        if (!staged) {
+            hadc_warn("filesync: cannot stage view frame (%u bytes)", (unsigned)ulen);
+            conn_close(c);
+            return false;
+        }
         return true;
     }
     if (u->kind == HFS_UP_META) {
@@ -703,7 +777,7 @@ static void conn_write(fs_conn_t *c)
     while (!g_fs.stop) {
         if (!fs_stage(c))
             return;
-        ssize_t n = send(c->fd, c->out + c->out_off, c->out_len - c->out_off,
+        ssize_t n = send(c->fd, c->out_buf + c->out_off, c->out_len - c->out_off,
                          MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR)
@@ -741,6 +815,7 @@ static void conn_close(fs_conn_t *c)
     conn_reset_frame(c);
     free(c->file.data);
     free(c->view);
+    free(c->out_ext);
     for (hfs_update_t *u = c->pending; u; ) {
         hfs_update_t *next = u->next;
         free(u->data);
@@ -794,15 +869,24 @@ static void apply_metadata_fd(int fd, const char *target, uint32_t mode,
 static void apply_metadata(const char *target, uint32_t mode, uint32_t uid,
                            uint32_t gid, int64_t mtime_ns, int64_t atime_ns)
 {
-    int fd = open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    char base[HADC_PATH_MAX];
+    int dfd = open_target_dir(g_fs.ctx, target, base, sizeof(base));
+    if (dfd < 0) {
+        hadc_warn("filesync: refusing metadata for %s: outside sync roots or symlinked path",
+                  target);
+        return;
+    }
+    int fd = openat(dfd, base, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         hadc_warn("filesync: open %s for metadata: %s", target, strerror(errno));
+        close(dfd);
         return;
     }
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
         apply_metadata_fd(fd, target, mode, uid, gid, mtime_ns, atime_ns);
     close(fd);
+    close(dfd);
 }
 
 /* Verify digest, write to a temp file, fsync, then rename over the target.
@@ -814,20 +898,18 @@ static void apply_received_file(recv_file_t *f)
         hadc_warn("filesync: digest mismatch for %s", f->target);
         return;
     }
-    char dir[HADC_PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s", f->target);
-    char *slash = strrchr(dir, '/');
-    if (slash)
-        *slash = '\0';
-    else
-        snprintf(dir, sizeof(dir), ".");
-    if (mkdir_p(dir) != 0) {
-        hadc_warn("filesync: cannot create dir %s: %s", dir, strerror(errno));
+    char base[HADC_PATH_MAX];
+    int dfd = open_target_dir(g_fs.ctx, f->target, base, sizeof(base));
+    if (dfd < 0) {
+        hadc_warn("filesync: refusing %s: outside sync roots or symlinked path", f->target);
         return;
     }
-    int fd = open(f->temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    char tmpname[HADC_PATH_MAX];
+    snprintf(tmpname, sizeof(tmpname), "%s.hadc.tmp", base);
+    int fd = openat(dfd, tmpname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         hadc_warn("filesync: open %s: %s", f->temp, strerror(errno));
+        close(dfd);
         return;
     }
     bool failed = false;
@@ -855,14 +937,17 @@ static void apply_received_file(recv_file_t *f)
     }
     if (failed) {
         hadc_warn("filesync: write %s failed: %s", f->temp, strerror(saved_errno));
-        unlink(f->temp);
+        unlinkat(dfd, tmpname, 0);
+        close(dfd);
         return;
     }
-    if (rename(f->temp, f->target) != 0) {
+    if (renameat(dfd, tmpname, dfd, base) != 0) {
         hadc_warn("filesync: rename %s: %s", f->target, strerror(errno));
-        unlink(f->temp);
+        unlinkat(dfd, tmpname, 0);
+        close(dfd);
         return;
     }
+    close(dfd);
     hadc_info("filesync: applied %s (%u bytes)", f->target, f->size);
     hadc_notify_sync(g_fs.ctx, f->target);
 }
@@ -903,7 +988,7 @@ static void conn_frame(fs_conn_t *c, const hfs_hdr_t *h, const uint8_t *payload)
         memcpy(&off, payload, 4);
         off = ntohl(off);
         size_t n = h->len - 4;
-        if ((size_t)off + n <= c->file.size)
+        if (off <= c->file.size && n <= c->file.size - off)
             memcpy(c->file.data + off, payload + 4, n);
     } else if (h->type == HFS_END && c->file.active) {
         apply_received_file(&c->file);
@@ -915,11 +1000,18 @@ static void conn_frame(fs_conn_t *c, const hfs_hdr_t *h, const uint8_t *payload)
         json_t *o = payload ? json_loadb((const char *)payload, h->len, 0, &jerr) : NULL;
         const char *path = o ? json_string_value(json_object_get(o, "path")) : NULL;
         if (path && path_allowed(g_fs.ctx, path)) {
-            if (unlink(path) == 0 || errno == ENOENT) {
+            char base[HADC_PATH_MAX];
+            int dfd = open_target_dir(g_fs.ctx, path, base, sizeof(base));
+            int rc = dfd >= 0 ? unlinkat(dfd, base, 0) : -1;
+            int saved = errno;
+            if (dfd >= 0)
+                close(dfd);
+            if (rc == 0 || (dfd >= 0 && saved == ENOENT)) {
                 hadc_info("filesync: deleted %s", path);
                 hadc_notify_sync(g_fs.ctx, path);
             } else {
-                hadc_warn("filesync: unlink %s failed: %s", path, strerror(errno));
+                hadc_warn("filesync: unlink %s failed: %s", path,
+                          dfd >= 0 ? strerror(saved) : "path escapes sync roots");
             }
         }
         if (o)
