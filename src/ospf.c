@@ -17,7 +17,6 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-#include <unistd.h>
 
 #include "ha-dhcpc/log.h"
 #include "ha-dhcpc/ipv4.h"
@@ -735,10 +734,12 @@ static void send_allspfrouters(const uint8_t *pkt, size_t len)
     }
 }
 
-/* Effective LSA age now (stored age at last refresh + time since). */
+/* Effective LSA age now (stored age at last refresh + time since). A backward
+ * clock step must not wrap the unsigned delta and instantly expire the LSA. */
 static uint32_t lsa_effective_age(const ospf_lsa_t *e, time_t now)
 {
-    return (uint32_t)ntohs(e->hdr.age) + (uint32_t)(now - e->originated);
+    time_t adv = now > e->originated ? now - e->originated : 0;
+    return (uint32_t)ntohs(e->hdr.age) + (uint32_t)adv;
 }
 
 static bool lsa_same(const ospf_lsa_hdr_t *a, const ospf_lsa_hdr_t *b)
@@ -1002,11 +1003,6 @@ static bool install_lsa(const uint8_t *lsapkt, size_t lsalen)
 }
 
 
-static bool lsrx_same(const ospf_lsa_hdr_t *a, const ospf_lsa_hdr_t *b)
-{
-    return lsa_same(a, b);
-}
-
 static void nbr_clear_lsreq(ospf_neighbor_t *n)
 {
     n->n_ls_req = 0;
@@ -1083,7 +1079,7 @@ static void nbr_set_state(ospf_neighbor_t *n, nbr_state_t next)
 static void nbr_lsrx_add(ospf_neighbor_t *n, const ospf_lsa_hdr_t *h)
 {
     for (size_t i = 0; i < OSPF_MAX_LSRX; i++) {
-        if (n->ls_rxmt[i].in_use && lsrx_same(&n->ls_rxmt[i].hdr, h)) {
+        if (n->ls_rxmt[i].in_use && lsa_same(&n->ls_rxmt[i].hdr, h)) {
             n->ls_rxmt[i].hdr = *h;
             n->ls_rxmt[i].last_sent = time(NULL);
             return;
@@ -1104,7 +1100,7 @@ static void nbr_lsrx_ack(ospf_neighbor_t *n, const ospf_lsa_hdr_t *ack)
 {
     for (size_t i = 0; i < OSPF_MAX_LSRX; i++) {
         if (!n->ls_rxmt[i].in_use) continue;
-        if (!lsrx_same(&n->ls_rxmt[i].hdr, ack)) continue;
+        if (!lsa_same(&n->ls_rxmt[i].hdr, ack)) continue;
         /* ack is sufficient if not older than what we have on rxmt list */
         if (!lsa_more_recent(&n->ls_rxmt[i].hdr, ack)) {
             n->ls_rxmt[i].in_use = false;
@@ -1719,7 +1715,6 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
     if (!n)
         return;
 
-    bool two_way = (n->state >= NSTATE_2WAY);
     /* Check if our router-id is listed in hello's neighbor list */
     bool see_self = false;
     size_t ncount = (ntohs(h->length) - sizeof(*h) - sizeof(*hello)) / 4;
@@ -1764,8 +1759,6 @@ static void handle_hello(const uint8_t *pkt, size_t len, struct in_addr src, osp
     }
     if (n->state < NSTATE_2WAY)
         n->lsa_sync_sent = false;
-
-    (void)two_way;
 }
 
 static ospf_if_t *iface_for_src(struct in_addr src)
@@ -2598,7 +2591,8 @@ static void ospf_tick_locked(void)
         if (!g_ospf.lsdb[i].valid) { remove_lsa_at(i); continue; }
         if (!g_ospf.lsdb[i].self && !graceful) {
             uint16_t age = ntohs(g_ospf.lsdb[i].hdr.age);
-            unsigned adv = (unsigned)(now - g_ospf.lsdb[i].originated);
+            unsigned adv = now > g_ospf.lsdb[i].originated
+                ? (unsigned)(now - g_ospf.lsdb[i].originated) : 0;
             if (age + adv >= OSPF_LSA_MAXAGE) {
                 remove_lsa_at(i);
                 continue;
