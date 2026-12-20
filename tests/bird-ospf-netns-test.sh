@@ -196,12 +196,15 @@ else
     fail "BIRD did not reach Full adjacency with ha-dhcpc (neighbors: $BIRD_NBR)"
 fi
 
-HADC_LAST_NBR_STATE="$(grep -E "ospf: neighbor $BIRD_IP .* -> [A-Za-z]+$" \
-    "$STATE_BASE/hadc.log" 2>/dev/null | tail -1 | awk '{print $NF}' || true)"
-if [[ "$HADC_LAST_NBR_STATE" == "Full" ]]; then
+# The daemon logs to syslog unless stderr is a tty, so read the neighbor state
+# from ctl status JSON instead of the (empty) hadc.log.
+HADC_NBR_STATE="$(printf '%s\n' "$HADC_STATUS" | sed -n '/^{/,$p' | \
+    jq -r --arg ip "$BIRD_IP" '.routing.ospf.neighbor_list[]? | select(.ip == $ip) | .state' \
+    2>/dev/null | tail -1)"
+if [[ "$HADC_NBR_STATE" == "full" ]]; then
     pass "ha-dhcpc sees BIRD neighbor $BIRD_IP in Full state"
 else
-    fail "ha-dhcpc did not reach/stay in Full adjacency with BIRD (last state: ${HADC_LAST_NBR_STATE:-none})"
+    fail "ha-dhcpc did not reach/stay in Full adjacency with BIRD (neighbor state: ${HADC_NBR_STATE:-none})"
 fi
 
 if printf '%s' "$HADC_ROUTES" | grep -Fq "$BIRD_STUB_NET"; then

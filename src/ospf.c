@@ -231,23 +231,31 @@ static void ospf_topo_bump(void)
  *   b1 = ((len-17)*c0 - c1) mod 255, b2 = (c1 - (len-16)*c0) mod 255.
  * Changing this formula changes the on-wire checksum bytes: upgrade all
  * cluster nodes together or they will reject each other's LSAs. */
+static void lsa_fletcher(const uint8_t *lsa, size_t len, uint8_t *b1_out, uint8_t *b2_out)
+{
+    /* The checksum field (offsets 16-17) is treated as zero; skipping it lets
+     * verification run on the received bytes without a mutable copy. len is
+     * bounded by OSPF_MTU, so the unreduced accumulators cannot overflow
+     * 32 bits and both sums are reduced once at the end. */
+    uint32_t c0 = 0, c1 = 0;
+    for (size_t i = 2; i < len; i++) {
+        uint8_t v = (i == 16 || i == 17) ? 0 : lsa[i];
+        c0 += v;
+        c1 += c0;
+    }
+    c0 %= 255;
+    c1 %= 255;
+    uint32_t p16 = (uint32_t)(((uint64_t)(len - 16) * c0) % 255);
+    uint32_t p17 = (uint32_t)(((uint64_t)(len - 17) * c0) % 255);
+    *b1_out = (uint8_t)((p17 + 255 - c1) % 255);
+    *b2_out = (uint8_t)((c1 + 255 - p16) % 255);
+}
+
 static uint16_t lsa_checksum(uint8_t *lsa, size_t len)
 {
     if (len < 18)
         return 0;
-    lsa[16] = 0;
-    lsa[17] = 0;
-    uint32_t c0 = 0, c1 = 0;
-    for (size_t i = 2; i < len; i++) {
-        c0 = (c0 + lsa[i]) % 255;
-        c1 = (c1 + c0) % 255;
-    }
-    uint32_t p16 = (uint32_t)(((uint64_t)(len - 16) * c0) % 255);
-    uint32_t p17 = (uint32_t)(((uint64_t)(len - 17) * c0) % 255);
-    uint32_t b1 = (p17 + 255 - c1) % 255;
-    uint32_t b2 = (c1 + 255 - p16) % 255;
-    lsa[16] = (uint8_t)b1;
-    lsa[17] = (uint8_t)b2;
+    lsa_fletcher(lsa, len, &lsa[16], &lsa[17]);
     return (uint16_t)((lsa[16] << 8) | lsa[17]);
 }
 
@@ -255,13 +263,9 @@ static bool lsa_checksum_ok(const uint8_t *lsa, size_t len)
 {
     if (len < 18)
         return false;
-    uint8_t tmp[OSPF_MTU];
-    if (len > sizeof(tmp))
-        return false;
-    memcpy(tmp, lsa, len);
-    uint16_t old = (uint16_t)((tmp[16] << 8) | tmp[17]);
-    uint16_t calc = lsa_checksum(tmp, len);
-    return old == calc;
+    uint8_t b1, b2;
+    lsa_fletcher(lsa, len, &b1, &b2);
+    return lsa[16] == b1 && lsa[17] == b2;
 }
 
 static uint32_t rid_to_u32(const char *s)
@@ -1208,17 +1212,18 @@ static int build_lsupdate(uint8_t *buf, size_t *outlen, bool self_only,
         memcpy(buf + off, &e->hdr, sizeof(e->hdr));
         if (e->body_len && e->body)
             memcpy(buf + off + sizeof(e->hdr), e->body, e->body_len);
-        /* Refresh age/checksum fields in the packet copy. A learned LSA's
-         * stored header age never advances, so flooding it verbatim would keep
-         * it young forever on every peer (an orphaned Grace-LSA would then be
-         * reinstalled each time a copy aged out, re-entering helper mode). */
+        /* Refresh the age in the packet copy. A learned LSA's stored header
+         * age never advances, so flooding it verbatim would keep it young
+         * forever on every peer (an orphaned Grace-LSA would then be
+         * reinstalled each time a copy aged out, re-entering helper mode).
+         * The Fletcher checksum excludes the age field, so the stored
+         * checksum stays valid and needs no recompute. */
         {
             uint32_t eff = e->self ? 0 : lsa_effective_age(e, time(NULL));
             if (eff > OSPF_LSA_MAXAGE)
                 eff = OSPF_LSA_MAXAGE;
             ((ospf_lsa_hdr_t *)(buf + off))->age = htons((uint16_t)eff);
         }
-        lsa_checksum(buf + off, l);
         off += l;
         nlsas++;
     }
@@ -1239,8 +1244,33 @@ static int build_lsupdate(uint8_t *buf, size_t *outlen, bool self_only,
     return more;
 }
 
-static void flood_lsas_to_neighbor(ospf_neighbor_t *n, bool self_only)
+/* Send one built LS Update page to n, adding its LSAs to n's retransmit list. */
+static void send_lsupdate_page(ospf_neighbor_t *n, const uint8_t *pkt, size_t len, uint32_t nlsas)
 {
+    size_t off = sizeof(ospf_hdr_t) + 4;
+    for (uint32_t k = 0; k < nlsas && off + sizeof(ospf_lsa_hdr_t) <= len; k++) {
+        const ospf_lsa_hdr_t *lh = (const ospf_lsa_hdr_t *)(pkt + off);
+        uint16_t llen = ntohs(lh->length);
+        if (llen < sizeof(*lh) || off + llen > len) break;
+        nbr_lsrx_add(n, lh);
+        off += llen;
+    }
+    send_to(n->ip, n->ifindex, pkt, len);
+}
+
+/* Flood the LSDB (or only self LSAs) in MTU-sized LS Update pages. With only
+ * == NULL every adjacent neighbor gets each page; otherwise just that
+ * neighbor. Pages are built once and shared, so flooding N neighbors no
+ * longer rebuilds the LSDB N times. */
+static void flood_lsas_pages(bool self_only, ospf_neighbor_t *only)
+{
+    if (!only) {
+        bool any = false;
+        for (size_t i = 0; i < OSPF_MAX_NEIGHBORS && !any; i++)
+            any = g_ospf.nbrs[i].in_use && g_ospf.nbrs[i].state >= NSTATE_2WAY;
+        if (!any)
+            return; /* nothing to send to: skip building the pages */
+    }
     uint8_t pkt[OSPF_MTU];
     size_t cursor = 0;
     for (;;) {
@@ -1254,30 +1284,39 @@ static void flood_lsas_to_neighbor(ospf_neighbor_t *n, bool self_only)
                 break;
             continue;
         }
-        /* add sent LSAs to retransmission list */
         uint32_t nlsas = 0;
         memcpy(&nlsas, pkt + sizeof(ospf_hdr_t), 4);
         nlsas = ntohl(nlsas);
-        size_t off = sizeof(ospf_hdr_t) + 4;
-        for (uint32_t k = 0; k < nlsas && off + sizeof(ospf_lsa_hdr_t) <= len; k++) {
-            const ospf_lsa_hdr_t *lh = (const ospf_lsa_hdr_t *)(pkt + off);
-            uint16_t llen = ntohs(lh->length);
-            if (llen < sizeof(*lh) || off + llen > len) break;
-            nbr_lsrx_add(n, lh);
-            off += llen;
+        if (only) {
+            send_lsupdate_page(only, pkt, len, nlsas);
+            char nbuf[INET_ADDRSTRLEN];
+            hadc_dbg("ospf: sent LS Update (%s, %u lsas) to %s", self_only ? "self" : "lsdb",
+                     nlsas, hadc_ipv4_format(only->ip, nbuf, sizeof(nbuf)));
+        } else {
+            size_t peers = 0;
+            for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
+                ospf_neighbor_t *n = &g_ospf.nbrs[i];
+                if (!n->in_use || n->state < NSTATE_2WAY)
+                    continue;
+                send_lsupdate_page(n, pkt, len, nlsas);
+                peers++;
+            }
+            hadc_dbg("ospf: sent LS Update (%s, %u lsas) to %zu peer(s)", self_only ? "self" : "lsdb",
+                     nlsas, peers);
         }
-        send_to(n->ip, n->ifindex, pkt, len);
-        char nbuf[INET_ADDRSTRLEN];
-        hadc_dbg("ospf: sent LS Update (%s, %u lsas) to %s", self_only ? "self" : "lsdb",
-                 nlsas, hadc_ipv4_format(n->ip, nbuf, sizeof(nbuf)));
         if (!more)
             break;
     }
 }
 
+static void flood_lsas_to_neighbor(ospf_neighbor_t *n, bool self_only)
+{
+    flood_lsas_pages(self_only, n);
+}
+
 static void flood_self_lsas_to_neighbor(ospf_neighbor_t *n)
 {
-    flood_lsas_to_neighbor(n, true);
+    flood_lsas_pages(true, n);
 }
 
 /* Flush every LSA originated by adv_net (net order) with MaxAge (RFC 2328: a
@@ -1316,7 +1355,7 @@ static size_t flush_lsas_maxage_adv(uint32_t adv_net)
         if (e->body_len && e->body)
             memcpy(lp + sizeof(e->hdr), e->body, e->body_len);
         ((ospf_lsa_hdr_t *)lp)->age = htons(OSPF_LSA_MAXAGE); /* seq: last instance */
-        lsa_checksum(lp, l);
+        /* Age is excluded from the Fletcher checksum: stored checksum is valid. */
         oh->length = htons((uint16_t)plen);
         finalize_ospf_packet(pkt, plen, oh);
         for (size_t k = 0; k < OSPF_MAX_NEIGHBORS; k++) {
@@ -1740,6 +1779,58 @@ static ospf_if_t *iface_for_src(struct in_addr src)
     return g_ospf.n_ifaces ? &g_ospf.ifaces[0] : NULL;
 }
 
+/* Flood only the LSAs just installed from a received update, instead of
+ * echoing the whole packet (which re-floods duplicates and fills every
+ * neighbor's retransmit list). offs/lens index the original packet. */
+static void flood_installed_lsas(const uint8_t *pkt,
+                                 const size_t *offs, const uint16_t *lens, size_t count,
+                                 struct in_addr src)
+{
+    uint8_t out[OSPF_MTU];
+    size_t idx = 0;
+    while (idx < count) {
+        memset(out, 0, sizeof(out));
+        ospf_hdr_t *oh = (ospf_hdr_t *)out;
+        oh->version = OSPF_VERSION;
+        oh->type = OSPF_LSUPDATE;
+        oh->router_id = htonl(g_ospf.router_id);
+        oh->area_id = htonl(OSPF_AREA_BACKBONE);
+        size_t poff = sizeof(*oh) + 4;
+        uint32_t nl = 0;
+        while (idx < count) {
+            uint16_t llen = lens[idx];
+            if (poff + llen > sizeof(out))
+                break;
+            memcpy(out + poff, pkt + offs[idx], llen);
+            poff += llen;
+            nl++;
+            idx++;
+        }
+        if (nl == 0) {
+            idx++; /* single LSA larger than any packet: unsendable, skip */
+            continue;
+        }
+        uint32_t nlbe = htonl(nl);
+        memcpy(out + sizeof(*oh), &nlbe, 4);
+        oh->length = htons((uint16_t)poff);
+        finalize_ospf_packet(out, poff, oh);
+        for (size_t ni = 0; ni < OSPF_MAX_NEIGHBORS; ni++) {
+            ospf_neighbor_t *nb = &g_ospf.nbrs[ni];
+            if (!nb->in_use || nb->state < NSTATE_2WAY)
+                continue;
+            if (nb->ip.s_addr == src.s_addr)
+                continue;
+            size_t roff = sizeof(*oh) + 4;
+            for (uint32_t k = 0; k < nl; k++) {
+                const ospf_lsa_hdr_t *fh = (const ospf_lsa_hdr_t *)(out + roff);
+                nbr_lsrx_add(nb, fh);
+                roff += ntohs(fh->length);
+            }
+            send_to(nb->ip, nb->ifindex, out, poff);
+        }
+    }
+}
+
 static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, const ospf_if_t *iface)
 {
     if (len < sizeof(ospf_hdr_t) + 4)
@@ -1752,7 +1843,11 @@ static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, 
     size_t off = sizeof(ospf_hdr_t) + 4;
     ospf_lsa_hdr_t acks[OSPF_MAX_LSAS];
     size_t nack = 0;
-    bool changed = false;
+    /* Byte ranges of LSAs that were actually installed (new/changed), so the
+     * flood below forwards only those instead of the whole received packet. */
+    size_t fwd_off[OSPF_MAX_LSAS];
+    uint16_t fwd_len[OSPF_MAX_LSAS];
+    size_t n_fwd = 0;
     for (uint32_t i = 0; i < nlsas && off + sizeof(ospf_lsa_hdr_t) <= len; i++) {
         const ospf_lsa_hdr_t *lh = (const ospf_lsa_hdr_t *)(pkt + off);
         uint16_t llen = ntohs(lh->length);
@@ -1760,8 +1855,13 @@ static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, 
             break;
         if (lsa_checksum_ok(pkt + off, llen)) {
             if (ntohl(lh->adv_router) != g_ospf.router_id) {
-                if (install_lsa(pkt + off, llen))
-                    changed = true;
+                if (install_lsa(pkt + off, llen)) {
+                    if (n_fwd < OSPF_MAX_LSAS) {
+                        fwd_off[n_fwd] = off;
+                        fwd_len[n_fwd] = llen;
+                        n_fwd++;
+                    }
+                }
             }
             if (nack < OSPF_MAX_LSAS)
                 acks[nack++] = *lh;
@@ -1807,29 +1907,11 @@ static void handle_lsupdate(const uint8_t *pkt, size_t len, struct in_addr src, 
         }
     }
 
-    if (changed) {
-        /* Flood received/newer LSAs to other neighbors and track retransmissions */
-        for (size_t ni = 0; ni < OSPF_MAX_NEIGHBORS; ni++) {
-            ospf_neighbor_t *nb = &g_ospf.nbrs[ni];
-            if (!nb->in_use || nb->state < NSTATE_2WAY)
-                continue;
-            if (nb->ip.s_addr == src.s_addr)
-                continue;
-            /* forward full update (simple) and add LSAs to rxmt */
-            size_t off3 = sizeof(ospf_hdr_t) + 4;
-            for (uint32_t i = 0; i < nlsas && off3 + sizeof(ospf_lsa_hdr_t) <= len; i++) {
-                const ospf_lsa_hdr_t *lh = (const ospf_lsa_hdr_t *)(pkt + off3);
-                uint16_t llen = ntohs(lh->length);
-                if (llen < sizeof(*lh) || off3 + llen > len) break;
-                nbr_lsrx_add(nb, lh);
-                off3 += llen;
-            }
-            send_to(nb->ip, nb->ifindex, pkt, len);
-        }
-        {
-            char sbuf[INET_ADDRSTRLEN];
-            hadc_dbg("ospf: LSDB updated/flooded from %s (%u lsas)", hadc_ipv4_format(src, sbuf, sizeof(sbuf)), nlsas);
-        }
+    if (n_fwd) {
+        flood_installed_lsas(pkt, fwd_off, fwd_len, n_fwd, src);
+        char sbuf[INET_ADDRSTRLEN];
+        hadc_dbg("ospf: LSDB updated/flooded from %s (%zu of %u lsas)",
+                 hadc_ipv4_format(src, sbuf, sizeof(sbuf)), n_fwd, nlsas);
     }
 }
 
@@ -1887,7 +1969,7 @@ static void handle_lsreq(const uint8_t *pkt, size_t len, struct in_addr src, con
             memcpy(out + ooff, &e->hdr, sizeof(e->hdr));
             if (e->body_len && e->body)
                 memcpy(out + ooff + sizeof(e->hdr), e->body, e->body_len);
-            lsa_checksum(out + ooff, l);
+            /* Stored header carries a valid checksum: no recompute needed. */
             ooff += l;
             nlsas++;
         }
@@ -2409,7 +2491,7 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
                     memcpy(lp + sizeof(old_self[i].hdr), old_self[i].body, old_self[i].body_len);
                 ((ospf_lsa_hdr_t *)lp)->age = htons(OSPF_LSA_MAXAGE);
                 ((ospf_lsa_hdr_t *)lp)->seq = old_self[i].hdr.seq;
-                lsa_checksum(lp, l);
+                /* Age/seq unchanged in the checksum sense: header is valid. */
                 size_t plen = sizeof(ospf_hdr_t) + 4 + l;
                 oh->length = htons((uint16_t)plen);
                 finalize_ospf_packet(pkt, plen, oh);
@@ -2434,10 +2516,7 @@ static void ospf_originate_locked(hadc_ctx_t *ctx,
              ridbuf, nlinks, want_default_route ? "yes" : "no",
              role_changed ? ", role change" : "");
 
-    for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
-        if (g_ospf.nbrs[i].in_use && g_ospf.nbrs[i].state >= NSTATE_2WAY)
-            flood_self_lsas_to_neighbor(&g_ospf.nbrs[i]);
-    }
+    flood_lsas_pages(true, NULL);
     ospf_topo_bump(); /* self LSAs were replaced; invalidate LSA/SPF caches */
     g_ospf.persist_dirty = true;
 }
@@ -2579,7 +2658,7 @@ static void ospf_tick_locked(void)
                     ((ospf_lsa_hdr_t *)(pkt + sizeof(*oh) + 4))->age =
                         htons((uint16_t)eff);
                 }
-                lsa_checksum(pkt + sizeof(*oh) + 4, l);
+                /* Age is excluded from the checksum: stored one stays valid. */
                 size_t plen = sizeof(*oh) + 4 + l;
                 oh->length = htons((uint16_t)plen);
                 finalize_ospf_packet(pkt, plen, oh);
@@ -2599,17 +2678,11 @@ static void ospf_tick_locked(void)
     }
 
     if (now - last_flood >= 30) {
-        for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
-            if (g_ospf.nbrs[i].in_use && g_ospf.nbrs[i].state >= NSTATE_2WAY)
-                flood_self_lsas_to_neighbor(&g_ospf.nbrs[i]);
-        }
+        flood_lsas_pages(true, NULL);
         last_flood = now;
     }
     if (now - last_full_flood >= 300) {
-        for (size_t i = 0; i < OSPF_MAX_NEIGHBORS; i++) {
-            if (g_ospf.nbrs[i].in_use && g_ospf.nbrs[i].state >= NSTATE_2WAY)
-                flood_lsas_to_neighbor(&g_ospf.nbrs[i], false);
-        }
+        flood_lsas_pages(false, NULL);
         last_full_flood = now;
     }
 }
@@ -2854,9 +2927,7 @@ static size_t ospf_default_candidates_locked(hadc_ctx_t *ctx, hadc_routing_defau
         c->age_s = lsa_effective_age(e, now);
         if (ctx) {
             for (size_t m = 0; m < ctx->conf.n_members; m++) {
-                char ms[INET_ADDRSTRLEN] = "";
-                inet_ntop(AF_INET, &ctx->conf.members[m].sync_address, ms, sizeof(ms));
-                if (!strcmp(ms, rid)) {
+                if (ctx->conf.members[m].sync_address.s_addr == e->hdr.adv_router) {
                     snprintf(c->origin, sizeof(c->origin), "%s", ctx->conf.members[m].id);
                     break;
                 }
