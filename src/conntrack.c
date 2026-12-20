@@ -303,9 +303,18 @@ struct hadc_conntrack {
     uint64_t compare_at_ms;
     uint32_t compare_last_missing;
     uint32_t compare_last_extra;
+    uint32_t compare_last_extra_pending;
     uint32_t compare_last_matched;
     uint32_t compare_last_gen;
     char compare_last_master[HADC_NODE_ID_MAX];
+
+    /* filter drops by reason (diagnostics; folded into st.dropped_entries) */
+    uint64_t drop_non_ipv4;
+    uint64_t drop_loopback;
+    uint64_t drop_local_originated;
+    uint64_t drop_owned_not_forwarded;
+    uint64_t drop_not_managed;
+    uint64_t drop_related;
 };
 
 static void shadow_hash_init(struct hadc_conntrack *ct);
@@ -421,20 +430,27 @@ static bool classify_non_local(const struct hadc_conntrack *ct, const hadc_ct_en
     bool nated = (e->flags & 1) || e->orig_src != e->repl_dst || e->orig_dst != e->repl_src ||
                  e->orig_sport != e->repl_dport || e->orig_dport != e->repl_sport;
     bool related = (e->flags & 2) != 0;
-    bool owned = ip_in_owned(ct, e->orig_src) || ip_in_owned(ct, e->orig_dst) ||
-                 ip_in_owned(ct, e->repl_src) || ip_in_owned(ct, e->repl_dst);
+    bool orig_src_owned = ip_in_owned(ct, e->orig_src);
+    bool repl_dst_owned = ip_in_owned(ct, e->repl_dst);
+    bool owned = orig_src_owned || repl_dst_owned || ip_in_owned(ct, e->orig_dst) ||
+                 ip_in_owned(ct, e->repl_src);
 
     if (ct->include_related && related && (owned || nated)) {
         if (reason) *reason = "related_helper";
         return true;
     }
     if (ct->non_local_only) {
-        if (nated && (owned || ip_in_owned(ct, e->orig_src) || ip_in_owned(ct, e->repl_dst))) {
-            if (reason) *reason = "nat_managed";
-            return true;
+        /* A NATed flow whose original source and translated source (the reply
+         * destination) are both local was originated by this node: the owning
+         * socket cannot move with the VIP, so replicating its conntrack state
+         * is useless. Forwarded SNAT/DNAT and hairpin keep a non-local
+         * original source. */
+        if (nated && orig_src_owned && repl_dst_owned) {
+            if (reason) *reason = "local_originated";
+            return false;
         }
-        if (owned && nated) {
-            if (reason) *reason = "owned_nat";
+        if (nated && owned) {
+            if (reason) *reason = "nat_managed";
             return true;
         }
         if (reason) *reason = owned ? "owned_not_forwarded" : "not_managed";
@@ -446,6 +462,23 @@ static bool classify_non_local(const struct hadc_conntrack *ct, const hadc_ct_en
     }
     if (reason) *reason = "not_managed";
     return false;
+}
+
+/* Attribute one filtered entry to its reason. Keeps dropped_entries the total
+ * while making the local-connection filter tunable from ctl status. */
+static void ct_note_filter_drop(struct hadc_conntrack *ct, const char *reason)
+{
+    if (!ct)
+        return;
+    ct->st.dropped_entries++;
+    if (!reason)
+        return;
+    if (!strcmp(reason, "non_ipv4")) ct->drop_non_ipv4++;
+    else if (!strcmp(reason, "loopback")) ct->drop_loopback++;
+    else if (!strcmp(reason, "local_originated")) ct->drop_local_originated++;
+    else if (!strcmp(reason, "owned_not_forwarded")) ct->drop_owned_not_forwarded++;
+    else if (!strcmp(reason, "not_managed")) ct->drop_not_managed++;
+    else if (!strcmp(reason, "related")) ct->drop_related++;
 }
 
 static void add_owned_addr_locked(struct hadc_conntrack *ct, struct in_addr a)
@@ -1704,8 +1737,19 @@ static void drain_ctnl(struct hadc_conntrack *ct)
             hadc_ct_entry_v1_t e; bool del=false; uint32_t ct_id=0;
             if(!parse_ct_entry_v4(nh,&e,&del,&ct_id)) continue;
             const char *reason=NULL;
-            if(ct->non_local_only && !classify_non_local(ct,&e,&reason)) continue;
-            if(!ct->include_related && (e.flags&2)) continue;
+            bool keep = true;
+            if(ct->non_local_only && !classify_non_local(ct,&e,&reason)) keep=false;
+            if(!ct->include_related && (e.flags&2)) { keep=false; if(!reason) reason="related"; }
+            /* Never filter deletes with the create-time policy: an entry that
+             * stops matching (VIP moved, lease renewed) must still be removed
+             * on replicas. A delete for untracked state is a cheap no-op. */
+            if(!keep && !del) {
+                /* Count live events only: dump rows repeat every snapshot and
+                 * would swamp the counter with the same long-lived entries. */
+                if (ct->role == HADC_ROLE_MASTER && event_msg)
+                    ct_note_filter_drop(ct, reason);
+                continue;
+            }
             if(ct->role==HADC_ROLE_MASTER){
                 if (ct->ctnl_dump_pending && !ct->ctnl_dump_aborted && event_msg) {
                     /* Buffer live events during snapshot dump; replay after successful
@@ -2414,10 +2458,18 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
         if (ct->role == HADC_ROLE_SLAVE && ct->rx_snapshot_active) {
             bool recent_handoff = ct->slave_recent_master_handoff;
             uint32_t extra = 0;
+            uint32_t extra_pending = 0;
             for (size_t i = 0; i < ct->n_shadow; i++) {
                 hadc_ct_shadow_ent_t *s = &ct->shadow[i];
                 if (!s->valid || s->seen_in_snapshot)
                     continue;
+                if (s->pending_del) {
+                    /* The master already deleted it; the entry is retained only
+                     * for the promotion grace window. Counting it as a
+                     * divergence makes the compare metric pure churn. */
+                    extra_pending++;
+                    continue;
+                }
                 extra++;
                 char desc[256];
                 ct_entry_log_tuple(desc, sizeof(desc), &s->e);
@@ -2462,22 +2514,28 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct->compare_at_ms = (uint64_t)hadc_now_ms();
             ct->compare_last_missing = ct->compare_missing_on_slave;
             ct->compare_last_extra = ct->compare_extra_on_slave;
+            ct->compare_last_extra_pending = extra_pending;
             ct->compare_last_matched = ct->compare_matched;
             ct->compare_last_gen = ct->compare_gen;
             snprintf(ct->compare_last_master, sizeof(ct->compare_last_master), "%s", ct->compare_master);
-            if (ct->compare_requested || ct->compare_last_missing || ct->compare_last_extra) {
-                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u matched=%u",
+            /* Extras are ordinary conntrack churn (see pending_del above), so
+             * only a missing entry is worth an info line; the ctl caller gets
+             * the full result as JSON. */
+            if (ct->compare_last_missing) {
+                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u matched=%u",
                           ct->compare_last_master[0] ? ct->compare_last_master : "?",
                           (unsigned)ct->compare_last_gen,
                           (unsigned)ct->compare_last_missing,
                           (unsigned)ct->compare_last_extra,
+                          (unsigned)ct->compare_last_extra_pending,
                           (unsigned)ct->compare_last_matched);
             } else {
-                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u matched=%u",
+                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u matched=%u",
                          ct->compare_last_master[0] ? ct->compare_last_master : "?",
                          (unsigned)ct->compare_last_gen,
                          (unsigned)ct->compare_last_missing,
                          (unsigned)ct->compare_last_extra,
+                         (unsigned)ct->compare_last_extra_pending,
                          (unsigned)ct->compare_last_matched);
             }
             ct->compare_requested = false;
@@ -2505,7 +2563,13 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
         const char *reason = NULL;
         bool del = (h->type == HADC_CT_MSG_DELETE) || (e->flags & 8);
         if (ct->role == HADC_ROLE_SLAVE) {
-            bool ok = classify_non_local(ct, e, &reason) || !ct->non_local_only;
+            /* The master already applied its own filter before sending, and it
+             * is authoritative for what must be replicated. Re-classifying
+             * with this node's address set can silently drop entries (e.g. a
+             * NATed flow whose local address is currently assigned only on the
+             * master). Keep the filter only for non-master senders. */
+            bool ok = p->peer_is_master || ct->rx_snapshot_active ||
+                      classify_non_local(ct, e, &reason) || !ct->non_local_only;
             if (ok || del) {
                 char desc[256] = "";
                 /* desc only feeds a DEBUG message on this per-entry path. */
@@ -2546,7 +2610,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                 stage_or_apply(ct, e, del);
                 ct->st.rx_entries++;
             } else {
-                ct->st.dropped_entries++;
+                ct_note_filter_drop(ct, reason);
                 hadc_dbg("conntrack: drop rx entry from %s reason=%s", p->id, reason ? reason : "filtered");
             }
         } else if (ct->role == HADC_ROLE_MASTER && (h->type == HADC_CT_MSG_UPSERT || h->type == HADC_CT_MSG_DELETE)) {
@@ -2589,7 +2653,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                 }
                 ct->st.rx_entries++;
             } else {
-                ct->st.dropped_entries++;
+                ct_note_filter_drop(ct, reason);
                 hadc_dbg("conntrack: drop master fix from %s reason=%s", p->id, reason ? reason : "filtered");
             }
         }
@@ -3256,6 +3320,7 @@ char *hadc_conntrack_compare_json(const hadc_ctx_t *ctx)
         json_object_set_new(cmp, "gen", json_integer((json_int_t)ct->compare_last_gen));
         json_object_set_new(cmp, "missing_on_slave", json_integer((json_int_t)ct->compare_last_missing));
         json_object_set_new(cmp, "extra_on_slave", json_integer((json_int_t)ct->compare_last_extra));
+        json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
         json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
         json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0));
     }
@@ -3312,11 +3377,20 @@ char *hadc_conntrack_status_json(const hadc_ctx_t *ctx)
             json_object_set_new(cmp, "gen", json_integer((json_int_t)ct->compare_last_gen));
             json_object_set_new(cmp, "missing_on_slave", json_integer((json_int_t)ct->compare_last_missing));
             json_object_set_new(cmp, "extra_on_slave", json_integer((json_int_t)ct->compare_last_extra));
+            json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
             json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
             json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0));
         }
+        json_t *dr = json_object();
+        json_object_set_new(dr, "non_ipv4", json_integer((json_int_t)ct->drop_non_ipv4));
+        json_object_set_new(dr, "loopback", json_integer((json_int_t)ct->drop_loopback));
+        json_object_set_new(dr, "local_originated", json_integer((json_int_t)ct->drop_local_originated));
+        json_object_set_new(dr, "owned_not_forwarded", json_integer((json_int_t)ct->drop_owned_not_forwarded));
+        json_object_set_new(dr, "not_managed", json_integer((json_int_t)ct->drop_not_managed));
+        json_object_set_new(dr, "related", json_integer((json_int_t)ct->drop_related));
         pthread_mutex_unlock((pthread_mutex_t *)&ct->lock);
         json_object_set_new(o, "compare", cmp);
+        json_object_set_new(o, "drop_reasons", dr);
     }
     char *txt = json_dumps(o, JSON_PRESERVE_ORDER | JSON_COMPACT);
     json_decref(o);

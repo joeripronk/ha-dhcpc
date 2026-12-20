@@ -300,6 +300,37 @@ static void test_classify_non_local(void) {
 
     memset(&e, 0, sizeof(e));
     e.family = AF_INET; e.addr_len = 4;
+    e.orig_src = inet_addr("203.0.113.10"); e.orig_sport = htons(5555);
+    e.orig_dst = inet_addr("8.8.8.8");      e.orig_dport = htons(443);
+    e.repl_src = inet_addr("8.8.8.8");      e.repl_sport = htons(443);
+    e.repl_dst = inet_addr("203.0.113.10"); e.repl_dport = htons(40000);
+    e.flags |= 1; /* locally originated and masqueraded: original+translated source local */
+    TASSERT(!classify_non_local(&ct, &e, &reason), "locally-originated NAT excluded");
+
+    memset(&e, 0, sizeof(e));
+    e.family = AF_INET; e.addr_len = 4;
+    e.orig_src = inet_addr("10.0.0.5");     e.orig_sport = htons(5555);
+    e.orig_dst = inet_addr("8.8.8.8");      e.orig_dport = htons(443);
+    e.repl_src = inet_addr("8.8.8.8");      e.repl_sport = htons(443);
+    e.repl_dst = inet_addr("203.0.113.10"); e.repl_dport = htons(40000);
+    e.flags |= 1; /* forwarded SNAT: client source is not local */
+    TASSERT(classify_non_local(&ct, &e, &reason), "forwarded SNAT still classified");
+
+    memset(&e, 0, sizeof(e));
+    e.family = AF_INET; e.addr_len = 4;
+    e.orig_src = inet_addr("10.0.0.5");     e.orig_sport = htons(6666);
+    e.orig_dst = inet_addr("203.0.113.10"); e.orig_dport = htons(80);
+    e.repl_src = inet_addr("10.0.0.7");     e.repl_sport = htons(8080);
+    e.repl_dst = inet_addr("10.0.0.5");     e.repl_dport = htons(5678);
+    e.flags |= 1; /* hairpin: original source stays non-local */
+    TASSERT(classify_non_local(&ct, &e, &reason), "hairpin NAT still classified");
+
+    TASSERT(ct.drop_local_originated == 0 && ct.st.dropped_entries == 0, "no counters before attribution");
+    ct_note_filter_drop(&ct, "local_originated");
+    TASSERT(ct.drop_local_originated == 1 && ct.st.dropped_entries == 1, "filter drop attributed");
+
+    memset(&e, 0, sizeof(e));
+    e.family = AF_INET; e.addr_len = 4;
     e.orig_src = inet_addr("203.0.113.10"); e.orig_dst = inet_addr("203.0.113.20");
     e.repl_src = e.orig_dst; e.repl_dst = e.orig_src; /* local-only */
     TASSERT(!classify_non_local(&ct, &e, &reason), "local-only excluded");
