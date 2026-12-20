@@ -580,19 +580,31 @@ static void handle_rtnl_addr_msg(struct hadc_conntrack *ct, hadc_ctx_t *ctx, str
 
     int len = (int)(nh->nlmsg_len - NLMSG_LENGTH(sizeof(*ifa)));
     struct rtattr *rta = IFA_RTA(ifa);
+    struct in_addr local = { 0 }, addr = { 0 };
+    bool have_local = false, have_addr = false;
     for (; RTA_OK(rta, len); rta = RTA_NEXT(rta, len)) {
-        if (rta->rta_type != IFA_LOCAL && rta->rta_type != IFA_ADDRESS)
-            continue;
         if (RTA_PAYLOAD(rta) < sizeof(struct in_addr))
             continue;
-        struct in_addr a;
-        memcpy(&a, RTA_DATA(rta), sizeof(a));
-        if (nh->nlmsg_type == RTM_NEWADDR)
-            add_owned_addr_locked(ct, a);
-        /* deletions handled by periodic full refresh/getifaddrs rebuild */
-        ct->addr_cache_valid = true;
-        break;
+        if (rta->rta_type == IFA_LOCAL) {
+            memcpy(&local, RTA_DATA(rta), sizeof(local));
+            have_local = true;
+        } else if (rta->rta_type == IFA_ADDRESS) {
+            memcpy(&addr, RTA_DATA(rta), sizeof(addr));
+            have_addr = true;
+        }
     }
+    /* On point-to-point links (PPPoE, tunnels) IFA_ADDRESS is the peer, and the
+     * kernel emits it before IFA_LOCAL: only trust it when no local address was
+     * reported. Adding the peer would mark the ISP gateway as node-owned. */
+    if (have_local) {
+        addr = local;
+    } else if (!have_addr) {
+        return;
+    }
+    if (nh->nlmsg_type == RTM_NEWADDR)
+        add_owned_addr_locked(ct, addr);
+    /* deletions handled by periodic full refresh/getifaddrs rebuild */
+    ct->addr_cache_valid = true;
 }
 
 static void drain_rtnl(struct hadc_conntrack *ct, hadc_ctx_t *ctx)
@@ -2819,13 +2831,16 @@ static void master_maybe_send_snapshot(struct hadc_conntrack *ct, hadc_ct_peer_t
 
     int rc = send_json_msg(ct, p, HADC_CT_MSG_SNAPSHOT_BEGIN, HADC_CT_F_SNAPSHOT | HADC_CT_F_RESYNC,
                            json_pack("{s:i}", "gen", (int)ct->generation));
-    if (rc <= 0) {
+    if (rc < 0) {
         hadc_warn("conntrack: snapshot begin send failed for %s", p->id[0] ? p->id : "peer");
         ctnl_abort_dump(ct);
-        if (rc < 0) close_peer(p);
-        else p->need_resync = true;
+        close_peer(p);
         return;
     }
+    /* rc==0 means the BEGIN frame is buffered in tx_partial and will flush in
+     * order before any snapshot entry. Treat it as sent: aborting here would
+     * leave the slave with a BEGIN but no END (the abort path skips peers whose
+     * snapshot_active is not yet set). */
     p->snapshot_active = true;
     ct->st.resync_count++;
     hadc_dbg("conntrack: snapshot begin -> %s gen=%u connect=%s",
