@@ -2153,6 +2153,14 @@ static void ospf_drain_rx_locked(void)
             continue;
         if (ntohl(h->area_id) != OSPF_AREA_BACKBONE)
             continue;
+        /* RFC 2328: the header checksum covers the packet except the 64-bit
+         * auth field. Recomputing over a packet that already carries its
+         * checksum folds to zero when it is valid. */
+        if (ospf_checksum_no_auth(pkt, plen) != 0) {
+            char sbuf[INET_ADDRSTRLEN];
+            hadc_dbg("ospf: bad packet checksum from %s, dropping", hadc_ipv4_format(src.sin_addr, sbuf, sizeof(sbuf)));
+            continue;
+        }
         if (!verify_auth(h, g_ospf.ctx)) {
             char sbuf[INET_ADDRSTRLEN];
             hadc_dbg("ospf: auth mismatch from %s, dropping", hadc_ipv4_format(src.sin_addr, sbuf, sizeof(sbuf)));
