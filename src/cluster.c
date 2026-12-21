@@ -177,24 +177,28 @@ bool hadc_route_forwarding(const hadc_ctx_t *ctx)
 
 void hadc_cluster_broadcast_graceful(hadc_ctx_t *ctx)
 {
-    /* Called from the main loop and the maintenance worker; snapshot the
-     * heartbeat-protected fields before sending. */
+    /* Called from the main loop and the maintenance worker; snapshot every
+     * heartbeat-protected field (including the conf strings, which a reload on
+     * the main loop swaps under the same lock) before sending. */
+    char self[HADC_NODE_ID_MAX], master[HADC_NODE_ID_MAX], sha[HADC_CONF_SHA_HEX];
     HB_LOCK(ctx);
     int fd = ctx->udp_fd;
     uint64_t until = ctx->graceful_restart_until_ms;
     uint64_t lease_version = ctx->lease.version;
     hadc_role_t role = ctx->role;
+    snprintf(self, sizeof(self), "%s", ctx->conf.self);
+    snprintf(master, sizeof(master), "%s", ctx->conf.designated_master);
+    snprintf(sha, sizeof(sha), "%s", ctx->conf.sha256);
     HB_UNLOCK(ctx);
     if (fd < 0)
         return;
     json_t *msg = json_pack("{s:s, s:s, s:s, s:I, s:I}", "type", HADC_MSG_GRACEFUL,
-                            "origin", ctx->conf.self, "master_id",
-                            ctx->conf.designated_master, "lease_version",
+                            "origin", self, "master_id", master, "lease_version",
                             (json_int_t)lease_version, "graceful_restart_until_ms",
                             (json_int_t)until);
     if (!msg)
         return;
-    json_object_set_new(msg, "conf_sha256", json_string(ctx->conf.sha256));
+    json_object_set_new(msg, "conf_sha256", json_string(sha));
     json_object_set_new(msg, "ts_ms", json_integer((json_int_t)hadc_realtime_ms()));
     json_object_set_new(msg, "role", json_string(hadc_role_name(role)));
     send_json_all(ctx, msg, "graceful_restart");
@@ -221,9 +225,13 @@ int hadc_cluster_set_graceful_restart(hadc_ctx_t *ctx, bool enable)
     uint64_t until = 0;
     if (enable)
         until = hadc_realtime_ms() + HADC_GRACEFUL_WINDOW_MS;
-    if (until == ctx->graceful_restart_until_ms && enable == hadc_cluster_graceful_active(ctx))
-        return 0;
     HB_LOCK(ctx);
+    uint64_t cur = ctx->graceful_restart_until_ms;
+    bool active = cur != 0 && (uint64_t)hadc_realtime_ms() < cur;
+    if (until == cur && enable == active) {
+        HB_UNLOCK(ctx);
+        return 0;
+    }
     ctx->graceful_restart_until_ms = until;
     HB_UNLOCK(ctx);
     if (enable)
@@ -571,7 +579,7 @@ static void *hb_thread_main(void *arg)
         HB_LOCK(ctx);
         if (ctx->hb_thread_stop) {
             HB_UNLOCK(ctx);
-            break;
+            goto done;
         }
         {
             uint32_t nap_ms = ctx->conf.cluster.heartbeat_ms ? ctx->conf.cluster.heartbeat_ms : 1000;
@@ -582,7 +590,7 @@ static void *hb_thread_main(void *arg)
         bool stop = ctx->hb_thread_stop;
         HB_UNLOCK(ctx);
         if (stop)
-            break;
+            goto done;
 
         HB_LOCK(ctx);
         snap.role = role_wire_for(ctx);
@@ -666,6 +674,9 @@ static void *hb_thread_main(void *arg)
         }
         last_send_ms = now_ms;
     }
+done:
+    if (send_fd >= 0)
+        close(send_fd);
     return NULL;
 }
 
@@ -1985,6 +1996,7 @@ void hadc_cluster_graceful_keepalive(hadc_ctx_t *ctx)
 {
     HB_LOCK(ctx);
     uint64_t until = ctx->graceful_restart_until_ms;
+    size_t n_members = ctx->conf.n_members;
     HB_UNLOCK(ctx);
     if (!until)
         return;
@@ -1994,7 +2006,7 @@ void hadc_cluster_graceful_keepalive(hadc_ctx_t *ctx)
         hadc_persist_save(ctx);
         return;
     }
-    if (ctx->conf.n_members != 0)
+    if (n_members != 0)
         hadc_cluster_broadcast_graceful(ctx);
 }
 
