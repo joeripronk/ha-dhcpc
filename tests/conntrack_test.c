@@ -497,6 +497,31 @@ static void test_compare_counts_extras_by_disposition(void) {
     TASSERT(shadow_find(&ct, &e) != NULL, "handoff retains extra");
 }
 
+static void test_overrun_forces_resync(void) {
+    struct hadc_conntrack ct;
+    memset(&ct, 0, sizeof(ct));
+    ct.role = HADC_ROLE_MASTER;
+    int sv[2];
+    TASSERT(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sv) == 0, "socketpair for overrun test");
+    if (sv[0] < 0) return;
+    ct.ctnl_fd = sv[0];
+
+    char msg[NLMSG_HDRLEN + 4];
+    memset(msg, 0, sizeof(msg));
+    struct nlmsghdr *nh = (struct nlmsghdr *)msg;
+    nh->nlmsg_len = NLMSG_LENGTH(4);
+    nh->nlmsg_type = NLMSG_OVERRUN;
+    TASSERT(send(sv[1], msg, nh->nlmsg_len, 0) == (ssize_t)nh->nlmsg_len, "send overrun message");
+
+    drain_ctnl(&ct);
+    TASSERT(ct.st.event_losses == 1, "overrun counted as netlink event loss");
+    TASSERT(ct.st.resync_count == 1, "overrun forces a resync");
+
+    close(sv[1]);
+    close(sv[0]);
+    ct.ctnl_fd = -1;
+}
+
 int main(void) {
     test_ct_entry_tuple_format();
     test_build_apply_msg_create_delete();
@@ -509,6 +534,7 @@ int main(void) {
     test_classify_non_local();
     test_compare_accounts_pending_deletes();
     test_compare_counts_extras_by_disposition();
+    test_overrun_forces_resync();
     if (failures) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;

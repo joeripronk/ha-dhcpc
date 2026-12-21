@@ -892,6 +892,14 @@ static int ctnl_open(struct hadc_conntrack *ct, bool subscribe_events)
 #endif
     }
     struct sockaddr_nl sa={.nl_family=AF_NETLINK,.nl_groups=groups};
+    if (subscribe_events) {
+        /* Bursts (a full conntrack table churning) overflow the default
+         * receive buffer and the kernel silently drops events; ask for a
+         * larger one. FORCE needs CAP_NET_ADMIN and bypasses rmem_max. */
+        int rcvbuf = 4 * 1024 * 1024;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) != 0)
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    }
     if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))!=0){close(fd);return -1;}
     ct->ctnl_fd=fd;
     ct->ctnl_subscribed = subscribe_events;
@@ -1665,15 +1673,42 @@ static void prune_shadow(struct hadc_conntrack *ct, uint64_t now)
     }
 }
 
+/* Conntrack multicast events carry no sequence numbers, so an overrun is the
+ * only in-band signal that events were dropped. Closing and reopening the
+ * socket would not repair the replica by itself: force a resync so the next
+ * master dump re-establishes both its own shadow and every connected slave. */
+static void ct_note_event_loss(struct hadc_conntrack *ct, const char *why)
+{
+    ct->st.event_losses++;
+    hadc_warn("conntrack: netlink event loss (%s), forcing resync", why);
+    for (size_t i = 0; i < ct->n_peers; i++)
+        ct->peers[i].need_resync = true;
+    ct->st.resync_count++;
+    /* Slave side has no event subscription; ask for a fresh snapshot if it
+     * ever sees a loss anyway. */
+    if (ct->role == HADC_ROLE_SLAVE)
+        ct->slave_resync_requested = true;
+}
+
 static void drain_ctnl(struct hadc_conntrack *ct)
 {
     if(ct->ctnl_fd<0) return;
     char buf[16384];
     for(;;){
         ssize_t n=recv(ct->ctnl_fd,buf,sizeof(buf),MSG_DONTWAIT);
-        if(n<0){ if(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR) break; ctnl_close(ct); return; }
+        if(n<0){
+            if(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR) break;
+            if(errno==ENOBUFS)
+                ct_note_event_loss(ct, "ENOBUFS");
+            ctnl_close(ct);
+            return;
+        }
         if(n==0) break;
         for(struct nlmsghdr *nh=(struct nlmsghdr*)buf; NLMSG_OK(nh,(unsigned)n); nh=NLMSG_NEXT(nh,n)){
+            if(nh->nlmsg_type==NLMSG_OVERRUN){
+                ct_note_event_loss(ct, "NLMSG_OVERRUN");
+                continue;
+            }
             if(nh->nlmsg_type==NLMSG_DONE){
                 /* dump completed; if not aborted, allow snapshot_end to be sent after flush */
                 hadc_dbg("conntrack: ct dump done seq=%u pending=%d", nh->nlmsg_seq, (int)ct->ctnl_dump_pending);
@@ -3397,12 +3432,13 @@ char *hadc_conntrack_status_json(const hadc_ctx_t *ctx)
                     : st.sip_helper == HADC_CT_HELPER_UNAVAILABLE ? "unavailable"
                     : st.sip_helper == HADC_CT_HELPER_DEGRADED ? "degraded" : "unknown";
     json_t *o = json_pack(
-        "{s:b,s:b,s:b,s:b,s:i,s:i,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:i,s:s,s:s}",
+        "{s:b,s:b,s:b,s:b,s:i,s:i,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:i,s:s,s:s}",
         "enabled", st.enabled, "running", st.running, "originating", st.originating,
         "replica", st.replica, "peer_count", st.peer_count, "peers_connected", st.peers_connected,
         "tx_frames", (json_int_t)st.tx_frames, "rx_frames", (json_int_t)st.rx_frames,
         "tx_entries", (json_int_t)st.tx_entries, "rx_entries", (json_int_t)st.rx_entries,
         "applied_entries", (json_int_t)st.applied_entries, "dropped_entries", (json_int_t)st.dropped_entries,
+        "event_losses", (json_int_t)st.event_losses,
         "resync_count", (json_int_t)st.resync_count, "queue_drops", (json_int_t)st.queue_drops,
         "shadow_entries", (int)st.shadow_entries,
         "sip_helper", sip, "sip_helper_reason", st.sip_helper_reason);
