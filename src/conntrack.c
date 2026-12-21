@@ -704,6 +704,7 @@ static uint8_t nla_get_u8(const struct nlattr *n)
 static int queue_entry(struct hadc_conntrack *ct, hadc_ct_peer_t *p, uint8_t type, const hadc_ct_entry_v1_t *e);
 static void stage_or_apply(struct hadc_conntrack *ct, const hadc_ct_entry_v1_t *e, bool del);
 static void ct_debug_entry(const struct hadc_conntrack *ct, const char *tag, const hadc_ct_entry_v1_t *e);
+static const char *ct_msg_name(uint8_t type);
 static void ct_entry_log_tuple(char *buf, size_t buflen, const hadc_ct_entry_v1_t *e);
 
 static bool same_tuple(const hadc_ct_entry_v1_t *a, const hadc_ct_entry_v1_t *b);
@@ -1327,7 +1328,9 @@ static void shadow_flush_timer_dirty(struct hadc_conntrack *ct)
 
 static void master_queue_entry_all(struct hadc_conntrack *ct, uint8_t type, const hadc_ct_entry_v1_t *e, const hadc_ct_peer_t *exclude)
 {
-    ct_debug_entry(ct, "tx", e);
+    char tag[32];
+    snprintf(tag, sizeof(tag), "tx %s", ct_msg_name(type));
+    ct_debug_entry(ct, tag, e);
     for (size_t i = 0; i < ct->n_peers; i++) {
         hadc_ct_peer_t *p = &ct->peers[i];
         if (!p->connected || !p->hello_ok) continue;
@@ -2360,6 +2363,23 @@ static void ct_entry_log_tuple(char *buf, size_t buflen, const hadc_ct_entry_v1_
 /* Debug instrumentation: at info level, log the full wire record on both sides
  * and at the kernel apply for one configured port.  Lets a failover capture
  * show whether a bad tuple originated with the sender or the applier. */
+static const char *ct_msg_name(uint8_t type)
+{
+    switch (type) {
+    case HADC_CT_MSG_SNAPSHOT_ENTRY: return "snapshot";
+    case HADC_CT_MSG_UPSERT: return "upsert";
+    case HADC_CT_MSG_DELETE: return "delete";
+    default: return "other";
+    }
+}
+
+static void ct_debug_ip(char *buf, size_t buflen, uint32_t addr)
+{
+    struct in_addr a = { .s_addr = addr };
+    if (!addr || !inet_ntop(AF_INET, &a, buf, buflen))
+        snprintf(buf, buflen, "-");
+}
+
 static void ct_debug_entry(const struct hadc_conntrack *ct, const char *tag,
                            const hadc_ct_entry_v1_t *e)
 {
@@ -2372,12 +2392,15 @@ static void ct_debug_entry(const struct hadc_conntrack *ct, const char *tag,
         return;
     char desc[256];
     ct_entry_log_tuple(desc, sizeof(desc), e);
+    char nsi[INET_ADDRSTRLEN], ndi[INET_ADDRSTRLEN];
+    ct_debug_ip(nsi, sizeof(nsi), e->nat_src_ip);
+    ct_debug_ip(ndi, sizeof(ndi), e->nat_dst_ip);
     hadc_info("conntrack debug %s: %s proto=%u ct_kind=%u flags=0x%x status=0x%x timeout=%u "
-              "nat_src_ip=%08x nat_src_port=%u nat_dst_ip=%08x nat_dst_port=%u seqadj_o=%d/%d",
+              "nat_src=%s:%u nat_dst=%s:%u seqadj_o=%d/%d",
               tag, desc, (unsigned)e->proto, (unsigned)e->ct_kind, (unsigned)e->flags,
               (unsigned)e->status, (unsigned)e->timeout_s,
-              (unsigned)e->nat_src_ip, (unsigned)ntohs(e->nat_src_port),
-              (unsigned)e->nat_dst_ip, (unsigned)ntohs(e->nat_dst_port),
+              nsi, (unsigned)ntohs(e->nat_src_port),
+              ndi, (unsigned)ntohs(e->nat_dst_port),
               (int)e->seqadj_orig_offset_before, (int)e->seqadj_orig_offset_after);
 }
 
@@ -2675,7 +2698,9 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct_entry_decode(&decoded, payload, true);
             e = &decoded;
         }
-        ct_debug_entry(ct, "rx", e);
+        char rxtag[64];
+        snprintf(rxtag, sizeof(rxtag), "rx %s from %s", ct_msg_name(h->type), p->id[0] ? p->id : "peer");
+        ct_debug_entry(ct, rxtag, e);
         const char *reason = NULL;
         bool del = (h->type == HADC_CT_MSG_DELETE) || (e->flags & 8);
         if (ct->role == HADC_ROLE_SLAVE) {
