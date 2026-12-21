@@ -501,6 +501,10 @@ static void test_overrun_forces_resync(void) {
     struct hadc_conntrack ct;
     memset(&ct, 0, sizeof(ct));
     ct.role = HADC_ROLE_MASTER;
+    hadc_ct_peer_t peer;
+    memset(&peer, 0, sizeof(peer));
+    ct.peers = &peer;
+    ct.n_peers = 1;
     int sv[2];
     TASSERT(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sv) == 0, "socketpair for overrun test");
     if (sv[0] < 0) return;
@@ -515,11 +519,13 @@ static void test_overrun_forces_resync(void) {
 
     drain_ctnl(&ct);
     TASSERT(ct.st.event_losses == 1, "overrun counted as netlink event loss");
-    TASSERT(ct.st.resync_count == 1, "overrun forces a resync");
+    TASSERT(ct.peers[0].need_resync, "overrun forces a peer resync");
 
     close(sv[1]);
     close(sv[0]);
     ct.ctnl_fd = -1;
+    ct.peers = NULL;
+    ct.n_peers = 0;
 }
 
 int main(void) {

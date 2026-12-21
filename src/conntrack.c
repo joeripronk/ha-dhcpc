@@ -1681,9 +1681,9 @@ static void ct_note_event_loss(struct hadc_conntrack *ct, const char *why)
 {
     ct->st.event_losses++;
     hadc_warn("conntrack: netlink event loss (%s), forcing resync", why);
+    /* The dump start (or its abort) accounts for the resync itself. */
     for (size_t i = 0; i < ct->n_peers; i++)
         ct->peers[i].need_resync = true;
-    ct->st.resync_count++;
     /* Slave side has no event subscription; ask for a fresh snapshot if it
      * ever sees a loss anyway. */
     if (ct->role == HADC_ROLE_SLAVE)
