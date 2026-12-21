@@ -296,6 +296,7 @@ struct hadc_conntrack {
     uint64_t compare_started_ms;
     uint32_t compare_missing_on_slave;
     uint32_t compare_extra_on_slave;
+    uint32_t compare_extra_kept;
     uint32_t compare_matched;
     uint32_t compare_gen;
     char compare_master[HADC_NODE_ID_MAX];
@@ -303,6 +304,7 @@ struct hadc_conntrack {
     uint64_t compare_at_ms;
     uint32_t compare_last_missing;
     uint32_t compare_last_extra;
+    uint32_t compare_last_extra_kept;
     uint32_t compare_last_extra_pending;
     uint32_t compare_last_removed;
     uint32_t compare_last_matched;
@@ -2451,6 +2453,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct->compare_started_ms = (uint64_t)hadc_now_ms();
             ct->compare_missing_on_slave = 0;
             ct->compare_extra_on_slave = 0;
+            ct->compare_extra_kept = 0;
             ct->compare_matched = 0;
             ct->compare_gen = ct->generation;
             snprintf(ct->compare_master, sizeof(ct->compare_master), "%s", p->id[0] ? p->id : "");
@@ -2471,6 +2474,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
         if (ct->role == HADC_ROLE_SLAVE && ct->rx_snapshot_active) {
             bool recent_handoff = ct->slave_recent_master_handoff;
             uint32_t extra = 0;
+            uint32_t extra_kept = 0;
             uint32_t extra_pending = 0;
             uint32_t removed = 0;
             for (size_t i = 0; i < ct->n_shadow; i++) {
@@ -2490,11 +2494,11 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                     shadow_invalidate(ct, s);
                     continue;
                 }
-                extra++;
                 char desc[256];
                 ct_entry_log_tuple(desc, sizeof(desc), &s->e);
                 if (recent_handoff) {
                     /* recent master handoff: entry missing from master's snapshot */
+                    extra_kept++;
                     s->seen_in_snapshot = true; /* avoid repeated reports for this snapshot cycle */
                     s->updated_ms = (uint64_t)hadc_now_ms();
                     if (ct->upsert_fixes) {
@@ -2521,6 +2525,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                     }
                 } else {
                     /* normal snapshot: master is authority, remove stale local/shadow state */
+                    extra++; /* counted as an extra that this compare prunes */
                     hadc_dbg("conntrack: master snapshot omits entry, removing stale slave state: %s", desc);
                     shadow_invalidate(ct, s);
                     if (ct->slave_apply_mode == HADC_CT_APPLY_IMMEDIATE) {
@@ -2530,33 +2535,40 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                 }
             }
             ct->compare_extra_on_slave = extra;
+            ct->compare_extra_kept = extra_kept;
             ct->compare_has_result = true;
             ct->compare_at_ms = (uint64_t)hadc_now_ms();
             ct->compare_last_missing = ct->compare_missing_on_slave;
             ct->compare_last_extra = ct->compare_extra_on_slave;
+            ct->compare_last_extra_kept = ct->compare_extra_kept;
             ct->compare_last_extra_pending = extra_pending;
             ct->compare_last_removed = removed;
             ct->compare_last_matched = ct->compare_matched;
             ct->compare_last_gen = ct->compare_gen;
             snprintf(ct->compare_last_master, sizeof(ct->compare_last_master), "%s", ct->compare_master);
-            /* Extras are ordinary conntrack churn (see pending_del above), so
-             * only a missing entry is worth an info line; the ctl caller gets
-             * the full result as JSON. */
+            /* Every shadow entry the snapshot did not mention is accounted for
+             * exactly once: extra_on_slave (pruned), extra_kept (retained during
+             * a handoff), removed (pending delete confirmed and pruned) or
+             * extra_pending (pending delete retained during a handoff). Extras
+             * are ordinary conntrack churn, so only a missing entry is worth an
+             * info line; the ctl caller gets the full result as JSON. */
             if (ct->compare_last_missing) {
-                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u removed=%u matched=%u",
+                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_kept=%u extra_pending=%u removed=%u matched=%u",
                           ct->compare_last_master[0] ? ct->compare_last_master : "?",
                           (unsigned)ct->compare_last_gen,
                           (unsigned)ct->compare_last_missing,
                           (unsigned)ct->compare_last_extra,
+                          (unsigned)ct->compare_last_extra_kept,
                           (unsigned)ct->compare_last_extra_pending,
                           (unsigned)ct->compare_last_removed,
                           (unsigned)ct->compare_last_matched);
             } else {
-                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_pending=%u removed=%u matched=%u",
+                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_kept=%u extra_pending=%u removed=%u matched=%u",
                          ct->compare_last_master[0] ? ct->compare_last_master : "?",
                          (unsigned)ct->compare_last_gen,
                          (unsigned)ct->compare_last_missing,
                          (unsigned)ct->compare_last_extra,
+                         (unsigned)ct->compare_last_extra_kept,
                          (unsigned)ct->compare_last_extra_pending,
                          (unsigned)ct->compare_last_removed,
                          (unsigned)ct->compare_last_matched);
@@ -3346,10 +3358,12 @@ char *hadc_conntrack_compare_json(const hadc_ctx_t *ctx)
         json_object_set_new(cmp, "gen", json_integer((json_int_t)ct->compare_last_gen));
         json_object_set_new(cmp, "missing_on_slave", json_integer((json_int_t)ct->compare_last_missing));
         json_object_set_new(cmp, "extra_on_slave", json_integer((json_int_t)ct->compare_last_extra));
+        json_object_set_new(cmp, "extra_kept_on_slave", json_integer((json_int_t)ct->compare_last_extra_kept));
         json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
         json_object_set_new(cmp, "removed_on_slave", json_integer((json_int_t)ct->compare_last_removed));
         json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
-        json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0));
+        json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0 &&
+                                                       ct->compare_last_extra_kept == 0));
     }
     pthread_mutex_unlock((pthread_mutex_t *)&ct->lock);
     char *txt = json_dumps(cmp, JSON_PRESERVE_ORDER | JSON_COMPACT);
@@ -3404,10 +3418,12 @@ char *hadc_conntrack_status_json(const hadc_ctx_t *ctx)
             json_object_set_new(cmp, "gen", json_integer((json_int_t)ct->compare_last_gen));
             json_object_set_new(cmp, "missing_on_slave", json_integer((json_int_t)ct->compare_last_missing));
             json_object_set_new(cmp, "extra_on_slave", json_integer((json_int_t)ct->compare_last_extra));
+            json_object_set_new(cmp, "extra_kept_on_slave", json_integer((json_int_t)ct->compare_last_extra_kept));
             json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
             json_object_set_new(cmp, "removed_on_slave", json_integer((json_int_t)ct->compare_last_removed));
             json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
-            json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0));
+            json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0 &&
+                                                           ct->compare_last_extra_kept == 0));
         }
         json_t *dr = json_object();
         json_object_set_new(dr, "non_ipv4", json_integer((json_int_t)ct->drop_non_ipv4));

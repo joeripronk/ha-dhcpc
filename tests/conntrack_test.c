@@ -454,6 +454,49 @@ static void test_compare_accounts_pending_deletes(void) {
     TASSERT(s != NULL && !s->pending_del, "snapshot entry revives pending delete");
 }
 
+static void test_compare_counts_extras_by_disposition(void) {
+    struct hadc_conntrack ct;
+    memset(&ct, 0, sizeof(ct));
+    if (ct_tables_ensure(&ct) != 0) { fprintf(stderr, "FAIL: ct_tables_ensure\n"); failures++; return; }
+    ct.role = HADC_ROLE_SLAVE;
+    hadc_ct_peer_t p;
+    memset(&p, 0, sizeof(p));
+    hadc_ct_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.len = htonl(0);
+
+    hadc_ct_entry_v1_t e;
+    memset(&e, 0, sizeof(e));
+    e.family = AF_INET; e.addr_len = 4; e.proto = IPPROTO_UDP;
+    inet_pton(AF_INET, "10.2.2.1", &e.orig_src);
+    inet_pton(AF_INET, "10.2.2.2", &e.orig_dst);
+    inet_pton(AF_INET, "10.2.2.2", &e.repl_src);
+    inet_pton(AF_INET, "9.9.9.9", &e.repl_dst);
+    e.orig_sport = htons(3333); e.orig_dport = htons(123);
+    e.repl_sport = htons(123); e.repl_dport = htons(4444);
+
+    /* Normal snapshot: an unseen extra is counted and pruned. */
+    stage_or_apply(&ct, &e, false);
+    h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
+    handle_frame(&ct, &p, &h, NULL);
+    h.type = HADC_CT_MSG_SNAPSHOT_END;
+    handle_frame(&ct, &p, &h, NULL);
+    TASSERT(ct.compare_last_extra == 1, "unseen extra counted");
+    TASSERT(ct.compare_last_extra_kept == 0, "pruned extra is not kept");
+    TASSERT(shadow_find(&ct, &e) == NULL, "unseen extra pruned");
+
+    /* Handoff grace: the same extra is kept for promotion instead. */
+    stage_or_apply(&ct, &e, false);
+    ct.slave_recent_master_handoff = true;
+    h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
+    handle_frame(&ct, &p, &h, NULL);
+    h.type = HADC_CT_MSG_SNAPSHOT_END;
+    handle_frame(&ct, &p, &h, NULL);
+    TASSERT(ct.compare_last_extra == 0, "kept extra is not counted as pruned");
+    TASSERT(ct.compare_last_extra_kept == 1, "handoff keeps extra");
+    TASSERT(shadow_find(&ct, &e) != NULL, "handoff retains extra");
+}
+
 int main(void) {
     test_ct_entry_tuple_format();
     test_build_apply_msg_create_delete();
@@ -465,6 +508,7 @@ int main(void) {
     test_parse_ct_nat_and_expectation();
     test_classify_non_local();
     test_compare_accounts_pending_deletes();
+    test_compare_counts_extras_by_disposition();
     if (failures) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
