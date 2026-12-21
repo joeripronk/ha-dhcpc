@@ -30,6 +30,7 @@ typedef struct {
     uint64_t applied_entries;
     uint64_t dropped_entries;
     uint64_t event_losses;
+    uint64_t ack_losses;
     uint64_t resync_count;
     uint64_t queue_drops;
     uint32_t shadow_entries;

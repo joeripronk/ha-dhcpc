@@ -294,9 +294,11 @@ struct hadc_conntrack {
     bool compare_requested;
     bool compare_in_progress;
     uint64_t compare_started_ms;
+    uint64_t compare_dropped_base;
     uint32_t compare_missing_on_slave;
     uint32_t compare_extra_on_slave;
     uint32_t compare_extra_kept;
+    uint32_t compare_apply_failed;
     uint32_t compare_matched;
     uint32_t compare_gen;
     char compare_master[HADC_NODE_ID_MAX];
@@ -307,6 +309,7 @@ struct hadc_conntrack {
     uint32_t compare_last_extra_kept;
     uint32_t compare_last_extra_pending;
     uint32_t compare_last_removed;
+    uint32_t compare_last_apply_failed;
     uint32_t compare_last_matched;
     uint32_t compare_last_gen;
     char compare_last_master[HADC_NODE_ID_MAX];
@@ -892,14 +895,13 @@ static int ctnl_open(struct hadc_conntrack *ct, bool subscribe_events)
 #endif
     }
     struct sockaddr_nl sa={.nl_family=AF_NETLINK,.nl_groups=groups};
-    if (subscribe_events) {
-        /* Bursts (a full conntrack table churning) overflow the default
-         * receive buffer and the kernel silently drops events; ask for a
-         * larger one. FORCE needs CAP_NET_ADMIN and bypasses rmem_max. */
-        int rcvbuf = 4 * 1024 * 1024;
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) != 0)
-            (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    }
+    /* Bursts (a full conntrack table churning, or a snapshot applying hundreds
+     * of entries) overflow the default receive buffer and the kernel drops
+     * messages: conntrack events, dump rows and apply ACKs all land here.
+     * FORCE needs CAP_NET_ADMIN and bypasses rmem_max. */
+    int rcvbuf = 4 * 1024 * 1024;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) != 0)
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))!=0){close(fd);return -1;}
     ct->ctnl_fd=fd;
     ct->ctnl_subscribed = subscribe_events;
@@ -1690,6 +1692,29 @@ static void ct_note_event_loss(struct hadc_conntrack *ct, const char *why)
         ct->slave_resync_requested = true;
 }
 
+/* Classify a netlink read error. ENOBUFS means the kernel could not enqueue a
+ * message to this socket (sk_rmem_alloc > sk_rcvbuf): an event, a dump row or
+ * an apply ACK was dropped. The error is cleared by the read that returned it,
+ * so the socket stays usable and must not be closed. Any other error does
+ * close it (reopened by the worker loop). */
+static void ct_handle_ctnl_error(struct hadc_conntrack *ct, int err)
+{
+    if (err != ENOBUFS) {
+        ctnl_close(ct);
+        return;
+    }
+    if (ct->ctnl_subscribed || ct->ctnl_dump_pending) {
+        ct_note_event_loss(ct, "ENOBUFS");
+    } else {
+        /* Only unicast apply ACKs are outstanding: the ACK timeout retries
+         * those applies, so losing one is not a state loss. */
+        ct->st.ack_losses++;
+        hadc_dbg("conntrack: netlink ACK loss (ENOBUFS), applies will retry");
+    }
+    if (ct->ctnl_dump_pending)
+        ctnl_abort_dump(ct); /* a partial dump must never end a snapshot */
+}
+
 static void drain_ctnl(struct hadc_conntrack *ct)
 {
     if(ct->ctnl_fd<0) return;
@@ -1698,9 +1723,10 @@ static void drain_ctnl(struct hadc_conntrack *ct)
         ssize_t n=recv(ct->ctnl_fd,buf,sizeof(buf),MSG_DONTWAIT);
         if(n<0){
             if(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR) break;
-            if(errno==ENOBUFS)
-                ct_note_event_loss(ct, "ENOBUFS");
-            ctnl_close(ct);
+            int err = errno;
+            ct_handle_ctnl_error(ct, err);
+            if (ct->ctnl_fd < 0) return;
+            if (err == ENOBUFS) continue; /* error cleared: drain what is queued */
             return;
         }
         if(n==0) break;
@@ -1774,6 +1800,13 @@ static void drain_ctnl(struct hadc_conntrack *ct)
                 continue;
             }
             if(NFNL_SUBSYS_ID(nh->nlmsg_type)!=NFNL_SUBSYS_CTNETLINK) continue;
+            /* Rows of an aborted dump still arrive carrying its sequence. They
+             * are a partial point-in-time view, not live events: forwarding
+             * them as events would replay stale state. A new dump increments
+             * the sequence, so the stale rows are dropped until then. */
+            if (!ct->ctnl_dump_pending && ct->ctnl_dump_seq != 0 &&
+                nh->nlmsg_seq == ct->ctnl_dump_seq)
+                continue;
             uint16_t mtype_raw = nh->nlmsg_type & 0x00ff;
             /* Kernel dump rows reuse IPCTNL_MSG_CT_NEW and carry the dump
              * request's seq; live multicast events carry seq 0. Treating dump
@@ -2486,9 +2519,11 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct->rx_snapshot_active = true;
             ct->compare_in_progress = true;
             ct->compare_started_ms = (uint64_t)hadc_now_ms();
+            ct->compare_dropped_base = ct->st.dropped_entries;
             ct->compare_missing_on_slave = 0;
             ct->compare_extra_on_slave = 0;
             ct->compare_extra_kept = 0;
+            ct->compare_apply_failed = 0;
             ct->compare_matched = 0;
             ct->compare_gen = ct->generation;
             snprintf(ct->compare_master, sizeof(ct->compare_master), "%s", p->id[0] ? p->id : "");
@@ -2571,6 +2606,14 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             }
             ct->compare_extra_on_slave = extra;
             ct->compare_extra_kept = extra_kept;
+            /* Kernel applies can fail asynchronously (ACK error or retry
+             * exhaustion) after the shadow was already updated, so fold the
+             * drops observed during this compare into the result: `equal`
+             * must not claim convergence while the kernel replica is stale.
+             * Applies failing after SNAPSHOT_END still move dropped_entries
+             * in the status JSON. */
+            uint32_t apply_failed = ct->compare_apply_failed +
+                (uint32_t)(ct->st.dropped_entries - ct->compare_dropped_base);
             ct->compare_has_result = true;
             ct->compare_at_ms = (uint64_t)hadc_now_ms();
             ct->compare_last_missing = ct->compare_missing_on_slave;
@@ -2578,6 +2621,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct->compare_last_extra_kept = ct->compare_extra_kept;
             ct->compare_last_extra_pending = extra_pending;
             ct->compare_last_removed = removed;
+            ct->compare_last_apply_failed = apply_failed;
             ct->compare_last_matched = ct->compare_matched;
             ct->compare_last_gen = ct->compare_gen;
             snprintf(ct->compare_last_master, sizeof(ct->compare_last_master), "%s", ct->compare_master);
@@ -2588,7 +2632,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
              * are ordinary conntrack churn, so only a missing entry is worth an
              * info line; the ctl caller gets the full result as JSON. */
             if (ct->compare_last_missing) {
-                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_kept=%u extra_pending=%u removed=%u matched=%u",
+                hadc_info("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_kept=%u extra_pending=%u removed=%u apply_failed=%u matched=%u",
                           ct->compare_last_master[0] ? ct->compare_last_master : "?",
                           (unsigned)ct->compare_last_gen,
                           (unsigned)ct->compare_last_missing,
@@ -2596,9 +2640,10 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                           (unsigned)ct->compare_last_extra_kept,
                           (unsigned)ct->compare_last_extra_pending,
                           (unsigned)ct->compare_last_removed,
+                          (unsigned)ct->compare_last_apply_failed,
                           (unsigned)ct->compare_last_matched);
             } else {
-                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_kept=%u extra_pending=%u removed=%u matched=%u",
+                hadc_dbg("conntrack: compare vs master %s gen=%u: missing_on_slave=%u extra_on_slave=%u extra_kept=%u extra_pending=%u removed=%u apply_failed=%u matched=%u",
                          ct->compare_last_master[0] ? ct->compare_last_master : "?",
                          (unsigned)ct->compare_last_gen,
                          (unsigned)ct->compare_last_missing,
@@ -2606,6 +2651,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                          (unsigned)ct->compare_last_extra_kept,
                          (unsigned)ct->compare_last_extra_pending,
                          (unsigned)ct->compare_last_removed,
+                         (unsigned)ct->compare_last_apply_failed,
                          (unsigned)ct->compare_last_matched);
             }
             ct->compare_requested = false;
@@ -2645,13 +2691,17 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                 /* desc only feeds a DEBUG message on this per-entry path. */
                 if (hadc_log_enabled(HADC_LOG_DEBUG))
                     ct_entry_log_tuple(desc, sizeof(desc), e);
-                /* master-authoritative frames during a snapshot window arrive as
-                 * SNAPSHOT_ENTRY or as replayed UPSERT/DELETE (dump rows are
-                 * CT_NEW messages routed through the event buffer); count them all. */
+                /* Only the dump rows describe the master at dump time. Events
+                 * replayed during the window (live UPSERT/DELETE) and timer
+                 * syncs are newer than the dump: TCP order guarantees
+                 * pre-BEGIN events predate it and post-BEGIN ones follow it,
+                 * so judging them against the dump would report false
+                 * divergences. They are still applied below. */
                 bool in_snap = ct->rx_snapshot_active;
+                bool dump_row = in_snap && h->type == HADC_CT_MSG_SNAPSHOT_ENTRY;
                 hadc_ct_shadow_ent_t *before = shadow_find(ct, e);
                 bool existed = before && before->valid;
-                if (in_snap) {
+                if (dump_row) {
                     if (del) {
                         if (existed)
                             ct->compare_matched++; /* agreed removal */
@@ -2675,7 +2725,8 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
                      * removing it lets steered packets create a no-NAT tuple
                      * that a later re-apply cannot supersede. */
                     if (ct->ctnl_fd < 0) (void)ctnl_open(ct, ct->role == HADC_ROLE_MASTER);
-                    (void)ctnl_apply_entry(ct, e, del);
+                    if (ctnl_apply_entry(ct, e, del) < 0 && in_snap)
+                        ct->compare_apply_failed++;
                 }
                 stage_or_apply(ct, e, del);
                 ct->st.rx_entries++;
@@ -3396,9 +3447,11 @@ char *hadc_conntrack_compare_json(const hadc_ctx_t *ctx)
         json_object_set_new(cmp, "extra_kept_on_slave", json_integer((json_int_t)ct->compare_last_extra_kept));
         json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
         json_object_set_new(cmp, "removed_on_slave", json_integer((json_int_t)ct->compare_last_removed));
+        json_object_set_new(cmp, "apply_failed_on_slave", json_integer((json_int_t)ct->compare_last_apply_failed));
         json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
         json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0 &&
-                                                       ct->compare_last_extra_kept == 0));
+                                                       ct->compare_last_extra_kept == 0 &&
+                                                       ct->compare_last_apply_failed == 0));
     }
     pthread_mutex_unlock((pthread_mutex_t *)&ct->lock);
     char *txt = json_dumps(cmp, JSON_PRESERVE_ORDER | JSON_COMPACT);
@@ -3432,13 +3485,13 @@ char *hadc_conntrack_status_json(const hadc_ctx_t *ctx)
                     : st.sip_helper == HADC_CT_HELPER_UNAVAILABLE ? "unavailable"
                     : st.sip_helper == HADC_CT_HELPER_DEGRADED ? "degraded" : "unknown";
     json_t *o = json_pack(
-        "{s:b,s:b,s:b,s:b,s:i,s:i,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:i,s:s,s:s}",
+        "{s:b,s:b,s:b,s:b,s:i,s:i,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:i,s:s,s:s}",
         "enabled", st.enabled, "running", st.running, "originating", st.originating,
         "replica", st.replica, "peer_count", st.peer_count, "peers_connected", st.peers_connected,
         "tx_frames", (json_int_t)st.tx_frames, "rx_frames", (json_int_t)st.rx_frames,
         "tx_entries", (json_int_t)st.tx_entries, "rx_entries", (json_int_t)st.rx_entries,
         "applied_entries", (json_int_t)st.applied_entries, "dropped_entries", (json_int_t)st.dropped_entries,
-        "event_losses", (json_int_t)st.event_losses,
+        "event_losses", (json_int_t)st.event_losses, "ack_losses", (json_int_t)st.ack_losses,
         "resync_count", (json_int_t)st.resync_count, "queue_drops", (json_int_t)st.queue_drops,
         "shadow_entries", (int)st.shadow_entries,
         "sip_helper", sip, "sip_helper_reason", st.sip_helper_reason);
@@ -3457,9 +3510,11 @@ char *hadc_conntrack_status_json(const hadc_ctx_t *ctx)
             json_object_set_new(cmp, "extra_kept_on_slave", json_integer((json_int_t)ct->compare_last_extra_kept));
             json_object_set_new(cmp, "extra_pending_on_slave", json_integer((json_int_t)ct->compare_last_extra_pending));
             json_object_set_new(cmp, "removed_on_slave", json_integer((json_int_t)ct->compare_last_removed));
+            json_object_set_new(cmp, "apply_failed_on_slave", json_integer((json_int_t)ct->compare_last_apply_failed));
             json_object_set_new(cmp, "matched", json_integer((json_int_t)ct->compare_last_matched));
             json_object_set_new(cmp, "equal", json_boolean(ct->compare_last_missing == 0 && ct->compare_last_extra == 0 &&
-                                                           ct->compare_last_extra_kept == 0));
+                                                           ct->compare_last_extra_kept == 0 &&
+                                                           ct->compare_last_apply_failed == 0));
         }
         json_t *dr = json_object();
         json_object_set_new(dr, "non_ipv4", json_integer((json_int_t)ct->drop_non_ipv4));

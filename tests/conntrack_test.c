@@ -147,6 +147,7 @@ static void test_shadow_stage_prune_and_compact(void) {
     TASSERT(ct.n_shadow == 1 && ct.shadow[0].valid, "pending delete survives grace window");
     prune_shadow(&ct, HADC_CT_SHADOW_DEL_GRACE_MS + 1000);
     TASSERT(ct.n_shadow == 0, "pending delete compacted after grace");
+    ct_tables_free(&ct);
 }
 
 static void test_shadow_eviction_when_full(void) {
@@ -179,6 +180,7 @@ static void test_shadow_eviction_when_full(void) {
     TASSERT(ct.st.dropped_entries == drops_before + 1, "eviction counted as drop pressure");
     TASSERT(ct.shadow[0].valid, "victim slot reused");
     TASSERT(ct.shadow[0].e.orig_sport == htons(9999), "oldest entry evicted/replaced");
+    ct_tables_free(&ct);
 }
 
 static void test_apply_pending_alloc_find(void) {
@@ -202,6 +204,7 @@ static void test_apply_pending_alloc_find(void) {
     ctnl_release_apply(&ct, f);
     hadc_ct_apply_pending_t *r = ctnl_alloc_apply(&ct);
     TASSERT(r != NULL, "reuse freed slot");
+    ct_tables_free(&ct);
 }
 
 
@@ -404,7 +407,7 @@ static void test_compare_accounts_pending_deletes(void) {
     stage_or_apply(&ct, &e, false);
     hadc_ct_shadow_ent_t *s = shadow_find(&ct, &e);
     TASSERT(s != NULL, "shadow entry staged");
-    if (!s) return;
+    if (!s) goto cleanup;
     s->pending_del = true;
     s->deleted_ms = (uint64_t)hadc_now_ms();
 
@@ -420,7 +423,7 @@ static void test_compare_accounts_pending_deletes(void) {
     stage_or_apply(&ct, &e, false);
     s = shadow_find(&ct, &e);
     TASSERT(s != NULL, "shadow entry restaged");
-    if (!s) return;
+    if (!s) goto cleanup;
     s->pending_del = true;
     s->deleted_ms = (uint64_t)hadc_now_ms();
     ct.slave_recent_master_handoff = true;
@@ -437,7 +440,7 @@ static void test_compare_accounts_pending_deletes(void) {
     stage_or_apply(&ct, &e, false);
     s = shadow_find(&ct, &e);
     TASSERT(s != NULL, "shadow entry restaged for revive");
-    if (!s) return;
+    if (!s) goto cleanup;
     s->pending_del = true;
     s->deleted_ms = (uint64_t)hadc_now_ms();
     h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
@@ -452,6 +455,8 @@ static void test_compare_accounts_pending_deletes(void) {
     TASSERT(ct.compare_last_removed == 0, "revived entry not counted removed");
     TASSERT(ct.compare_last_extra_pending == 0, "revived entry not pending");
     TASSERT(s != NULL && !s->pending_del, "snapshot entry revives pending delete");
+cleanup:
+    ct_tables_free(&ct);
 }
 
 static void test_compare_counts_extras_by_disposition(void) {
@@ -495,6 +500,93 @@ static void test_compare_counts_extras_by_disposition(void) {
     TASSERT(ct.compare_last_extra == 0, "kept extra is not counted as pruned");
     TASSERT(ct.compare_last_extra_kept == 1, "handoff keeps extra");
     TASSERT(shadow_find(&ct, &e) != NULL, "handoff retains extra");
+    ct_tables_free(&ct);
+}
+
+static void test_compare_judges_only_dump_rows(void) {
+    struct hadc_conntrack ct;
+    memset(&ct, 0, sizeof(ct));
+    if (ct_tables_ensure(&ct) != 0) { fprintf(stderr, "FAIL: ct_tables_ensure\n"); failures++; return; }
+    ct.role = HADC_ROLE_SLAVE;
+    hadc_ct_peer_t p;
+    memset(&p, 0, sizeof(p));
+    hadc_ct_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    h.len = htonl(0);
+
+    hadc_ct_entry_v1_t e;
+    memset(&e, 0, sizeof(e));
+    e.family = AF_INET; e.addr_len = 4; e.proto = IPPROTO_TCP;
+    inet_pton(AF_INET, "10.3.3.1", &e.orig_src);
+    inet_pton(AF_INET, "10.3.3.2", &e.orig_dst);
+    inet_pton(AF_INET, "10.3.3.2", &e.repl_src);
+    inet_pton(AF_INET, "7.7.7.7", &e.repl_dst);
+    e.orig_sport = htons(5555); e.orig_dport = htons(443);
+    e.repl_sport = htons(443); e.repl_dport = htons(6666);
+
+    stage_or_apply(&ct, &e, false);
+    h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
+    handle_frame(&ct, &p, &h, NULL);
+
+    /* Live replay during the window is newer than the dump. */
+    hadc_ct_entry_v1_t e2 = e;
+    e2.status = 0x1234; e2.tcp_state = 5;
+    h.type = HADC_CT_MSG_UPSERT; h.len = htonl(sizeof(e2));
+    handle_frame(&ct, &p, &h, (const uint8_t *)&e2);
+
+    ct.st.dropped_entries += 2; /* async apply failures in the window */
+
+    h.type = HADC_CT_MSG_SNAPSHOT_END; h.len = htonl(0);
+    handle_frame(&ct, &p, &h, NULL);
+    TASSERT(ct.compare_last_missing == 0, "replayed live update not judged against the dump");
+    TASSERT(ct.compare_last_extra == 0, "replayed live update counted as seen");
+    TASSERT(ct.compare_last_apply_failed == 2, "apply failures surfaced in compare");
+    hadc_ct_shadow_ent_t *s = shadow_find(&ct, &e);
+    TASSERT(s != NULL && s->e.status == 0x1234, "replayed live update kept as newest state");
+
+    /* A dump row with a significant change is judged. */
+    h.type = HADC_CT_MSG_SNAPSHOT_BEGIN;
+    handle_frame(&ct, &p, &h, NULL);
+    hadc_ct_entry_v1_t e3 = e;
+    e3.status = 0x5678;
+    h.type = HADC_CT_MSG_SNAPSHOT_ENTRY; h.len = htonl(sizeof(e3));
+    handle_frame(&ct, &p, &h, (const uint8_t *)&e3);
+    h.type = HADC_CT_MSG_SNAPSHOT_END; h.len = htonl(0);
+    handle_frame(&ct, &p, &h, NULL);
+    TASSERT(ct.compare_last_missing == 1, "dump row divergence counted");
+    ct_tables_free(&ct);
+}
+
+static void test_ctnl_enobufs_keeps_socket(void) {
+    struct hadc_conntrack ct;
+    memset(&ct, 0, sizeof(ct));
+    ct.role = HADC_ROLE_SLAVE;
+    int sv[2];
+    TASSERT(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sv) == 0, "socketpair for ENOBUFS test");
+    if (sv[0] < 0) return;
+    ct.ctnl_fd = sv[0];
+
+    /* Apply-ACK loss: the socket survives and is classified separately. */
+    ct_handle_ctnl_error(&ct, ENOBUFS);
+    TASSERT(ct.ctnl_fd == sv[0], "ENOBUFS keeps the apply socket");
+    TASSERT(ct.st.ack_losses == 1 && ct.st.event_losses == 0, "ACK loss classified");
+
+    /* Subscribed event socket: a real event loss forces a resync. */
+    ct.ctnl_subscribed = true;
+    ct_handle_ctnl_error(&ct, ENOBUFS);
+    TASSERT(ct.st.event_losses == 1, "event loss counted when subscribed");
+    ct.ctnl_subscribed = false;
+
+    /* Dump in progress: the view may be partial, so the dump must be aborted. */
+    ct.ctnl_dump_pending = true;
+    ct_handle_ctnl_error(&ct, ENOBUFS);
+    TASSERT(ct.st.event_losses == 2, "dump loss counted as event loss");
+    TASSERT(!ct.ctnl_dump_pending && ct.dump_failed, "partial dump aborted");
+
+    /* Other errors still close the socket. */
+    ct_handle_ctnl_error(&ct, EBADF);
+    TASSERT(ct.ctnl_fd == -1, "fatal netlink error closes the socket");
+    close(sv[1]);
 }
 
 static void test_overrun_forces_resync(void) {
@@ -540,6 +632,8 @@ int main(void) {
     test_classify_non_local();
     test_compare_accounts_pending_deletes();
     test_compare_counts_extras_by_disposition();
+    test_compare_judges_only_dump_rows();
+    test_ctnl_enobufs_keeps_socket();
     test_overrun_forces_resync();
     if (failures) {
         fprintf(stderr, "%d test(s) failed\n", failures);
