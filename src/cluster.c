@@ -72,7 +72,7 @@ static int g_last_gw_mac_role = -1;
 
 static void propagate_role(hadc_ctx_t *ctx);
 static bool beats(const hadc_member_t *a, const char *b_id, int b_prio);
-static const hadc_member_t *election_winner(hadc_ctx_t *ctx);
+static const hadc_member_t *best_alive(hadc_ctx_t *ctx, bool include_self);
 int cluster_startup_claim(hadc_ctx_t *ctx, char *out, size_t outsz);
 static bool master_is_alive(hadc_ctx_t *ctx, const char *id);
 static void age_peers(hadc_ctx_t *ctx);
@@ -312,21 +312,31 @@ static uint64_t hb_seen_bits(const hadc_ctx_t *ctx)
     return bits;
 }
 
+/* Fill one binary heartbeat frame. Single source of the wire layout, shared by
+ * the main loop (build_bin_heartbeat) and the hb thread (which fills it from
+ * its lock-held snapshot). Returns the full frame length (base + bitmap). */
+static size_t hb_fill(uint8_t *out, uint8_t self_idx, uint8_t master_idx, uint8_t role,
+                      uint64_t lease_version, uint32_t ts_low32, uint64_t bits, size_t blen)
+{
+    memset(out, 0, HADC_WIRE_HB_LEN + blen);
+    out[1] = self_idx;
+    out[2] = master_idx;
+    out[3] = role;
+    put_be(out + 4, lease_version, 8);
+    put_be(out + 12, ts_low32, 4);
+    for (size_t j = 0; j < blen; j++)
+        out[HADC_WIRE_HB_LEN + j] = (uint8_t)(bits >> (8 * j));
+    return HADC_WIRE_HB_LEN + blen;
+}
+
 /* Main-loop only (peers[] is main-loop state; the hb thread builds its frame
  * from its snapshot). Returns the full frame length (base + bitmap). */
 static size_t build_bin_heartbeat(const hadc_ctx_t *ctx, uint8_t *out)
 {
-    size_t blen = hb_bitmap_len(ctx);
-    memset(out, 0, HADC_WIRE_HB_LEN + blen);
-    out[1] = (uint8_t)member_index(ctx, ctx->conf.self);
-    out[2] = (uint8_t)member_index(ctx, ctx->conf.designated_master);
-    out[3] = role_wire_for(ctx);
-    put_be(out + 4, ctx->lease.version, 8);
-    put_be(out + 12, hadc_realtime_ms() & 0xffffffffu, 4);
-    uint64_t bits = hb_seen_bits(ctx);
-    for (size_t j = 0; j < blen; j++)
-        out[HADC_WIRE_HB_LEN + j] = (uint8_t)(bits >> (8 * j));
-    return HADC_WIRE_HB_LEN + blen;
+    return hb_fill(out, (uint8_t)member_index(ctx, ctx->conf.self),
+                   (uint8_t)member_index(ctx, ctx->conf.designated_master),
+                   role_wire_for(ctx), ctx->lease.version,
+                   (uint32_t)hadc_realtime_ms(), hb_seen_bits(ctx), hb_bitmap_len(ctx));
 }
 
 static int decode_bin_heartbeat(const hadc_ctx_t *ctx, const uint8_t *p, size_t len,
@@ -624,12 +634,6 @@ static void *hb_thread_main(void *arg)
         }
 
         uint8_t hb[32];
-        memset(hb, 0, sizeof(hb));
-        hb[1] = snap.self_idx;
-        hb[2] = snap.master_idx;
-        hb[3] = snap.role;
-        put_be(hb + 4, snap.lease_version, 8);
-        put_be(hb + 12, (uint64_t)hadc_realtime_ms() & 0xffffffffu, 4);
         uint64_t bits = snap.self_idx < HADC_MEMBERS_MAX ? (1ULL << snap.self_idx) : 0;
         for (uint8_t i = 0; i < snap.n_members; i++)
             if (snap.peer_alive[i])
@@ -637,9 +641,8 @@ static void *hb_thread_main(void *arg)
         size_t blen = (snap.n_members + 7) / 8;
         if (!blen)
             blen = 1;
-        for (size_t j = 0; j < blen; j++)
-            hb[HADC_WIRE_HB_LEN + j] = (uint8_t)(bits >> (8 * j));
-        size_t hlen = HADC_WIRE_HB_LEN + blen;
+        size_t hlen = hb_fill(hb, snap.self_idx, snap.master_idx, snap.role,
+                              snap.lease_version, (uint32_t)hadc_realtime_ms(), bits, blen);
 
         /* Elapsed-time measurement for the stall watchdog must be monotonic:
          * a realtime step (NTP/date) would underflow the uint64_t delta and
@@ -1454,7 +1457,7 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
             const hadc_member_t *claim = member_by_id(ctx, msg.new_master);
             bool ours = !strcmp(msg.new_master, ctx->conf.self);
             bool authority = !strcmp(msg.origin, ctx->conf.designated_master);
-            const hadc_member_t *winner = election_winner(ctx);
+            const hadc_member_t *winner = best_alive(ctx, true);
 
             /* Plan §4: only the election winner's announcements (or a push from
                the master we already follow) move the role; a lower-ranked
@@ -1730,27 +1733,8 @@ static bool quorum_closure_ok(const hadc_ctx_t *ctx)
     return true;
 }
 
-/* The member that should be master under plan §4, among the members we
- * consider live (ourself included). */
-static const hadc_member_t *election_winner(hadc_ctx_t *ctx)
-{
-    const hadc_member_t *best = NULL;
-
-    for (size_t i = 0; i < ctx->conf.n_members; i++) {
-        const hadc_member_t *m = &ctx->conf.members[i];
-        bool live = !strcmp(m->id, ctx->conf.self);
-
-        if (!live)
-            live = ctx->peers[i].alive;
-        if (!live)
-            continue;
-        if (!best || beats(m, best->id, best->priority))
-            best = m;
-    }
-    return best;
-}
-
-/* Highest-priority live member; ties by lowest node id. */
+/* Highest-priority live member; ties by lowest node id. include_self selects
+ * whether this node counts as live (the election winner always includes it). */
 static const hadc_member_t *best_alive(hadc_ctx_t *ctx, bool include_self)
 {
     const hadc_member_t *best = NULL;
@@ -2471,12 +2455,12 @@ static int timesync_run(hadc_ctx_t *ctx, uint64_t window)
     if (ctx->udp_fd < 0 || !hadc_cluster_has_peers(ctx))
         return 0;
 
+    uint8_t hb[32];
+    size_t hlen = build_bin_heartbeat(ctx, hb);
     for (size_t i = 0; i < ctx->conf.n_members; i++) {
         const hadc_member_t *m = &ctx->conf.members[i];
-        uint8_t hb[32];
         if (!strcmp(m->id, ctx->conf.self))
             continue;
-        size_t hlen = build_bin_heartbeat(ctx, hb);
         struct sockaddr_in to = { .sin_family = AF_INET,
                                    .sin_port = htons(ctx->conf.cluster.port),
                                    .sin_addr = m->sync_address };
