@@ -2698,7 +2698,7 @@ static void handle_frame(struct hadc_conntrack *ct, hadc_ct_peer_t *p, const had
             ct_entry_decode(&decoded, payload, true);
             e = &decoded;
         }
-        char rxtag[64];
+        char rxtag[HADC_NODE_ID_MAX + 24];
         snprintf(rxtag, sizeof(rxtag), "rx %s from %s", ct_msg_name(h->type), p->id[0] ? p->id : "peer");
         ct_debug_entry(ct, rxtag, e);
         const char *reason = NULL;
