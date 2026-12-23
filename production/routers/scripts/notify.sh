@@ -6,10 +6,10 @@ state=${STATE:-${1:-}}
 case "$state" in
 MASTER)
 	/etc/init.d/named start
-	/etc/init.d/kea-ha start
+	/etc/ha-dhcpc/scripts/kea-ha start
 	;;
 BACKUP|FAULT|STOP)
-	/etc/init.d/kea-ha stop
+	/etc/ha-dhcpc/scripts/kea-ha stop
 	/etc/init.d/named stop
 	;;
 esac
