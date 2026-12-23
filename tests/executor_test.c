@@ -140,6 +140,43 @@ int main(void)
             return fail("slave keeps its own default route");
     }
 
+    /* slave_sync_wan keeps the synced WAN address ready for takeover but the
+     * default still points at the active master (the backup route), never at
+     * the ISP. With no known master nexthop the synced default is kept. */
+    {
+        struct in_addr backup, gw;
+        hadc_ctx_t ctx;
+        hadc_lease_t lease;
+        hadc_desired_t d;
+
+        inet_pton(AF_INET, "192.168.10.1", &backup);
+        inet_pton(AF_INET, "143.177.172.1", &gw);
+
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&lease, 0, sizeof(lease));
+        ctx.role = HADC_ROLE_SLAVE;
+        ctx.conf.apply.routes = true;
+        ctx.conf.apply.slave_sync_wan = true;
+        ctx.conf.apply.backup_gateway = backup;
+        lease.state = HADC_LEASE_BOUND;
+        inet_pton(AF_INET, "143.177.172.194", &lease.address);
+        lease.netmask.s_addr = inet_addr("255.255.255.0");
+        lease.gateway = gw;
+
+        hadc_executor_desired(&ctx, &lease, &d);
+        if (!d.present || d.address.s_addr != lease.address.s_addr)
+            return fail("sync_wan keeps the public ip ready");
+        if (d.gateway.s_addr != 0)
+            return fail("sync_wan drops the ISP default route");
+        if (!d.backup_route || d.backup_gateway.s_addr != backup.s_addr)
+            return fail("sync_wan defaults via the active master");
+
+        ctx.conf.apply.backup_gateway.s_addr = 0;
+        hadc_executor_desired(&ctx, &lease, &d);
+        if (d.gateway.s_addr != gw.s_addr)
+            return fail("sync_wan without a master nexthop keeps the synced default");
+    }
+
     /* Server-id pin: the field is populated from the lease and participates in
      * the canonical hash, so a server-id change re-triggers apply and a stable
      * input yields a stable hash. */

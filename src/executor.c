@@ -750,9 +750,11 @@ void hadc_executor_desired(hadc_ctx_t *ctx, const hadc_lease_t *lease, hadc_desi
     out->n_cluster_ifaces = ctx->conf.cluster.n_ifaces;
     for (size_t i = 0; i < out->n_cluster_ifaces; i++)
         out->cluster_ifaces[i] = ctx->conf.cluster.ifaces[i];
-    /* Backup default route: a slave keeps a higher-metric route so it stays
-     * reachable when its synced lease has no gateway; a master never uses it.
-     * Effective gateway may come from static config or fabric-learned routing. */
+    /* Slave-only default via the active master (the backup gateway). Installed
+     * with a higher metric so a lease-derived primary wins whenever it exists;
+     * with slave_sync_wan the ISP default is dropped, leaving this as the
+     * default. A master never uses it. Effective gateway may come from static
+     * config or fabric-learned routing. */
     out->backup_route = (ctx->role == HADC_ROLE_SLAVE) && out->backup_gateway.s_addr != 0 &&
                         !forwarding;
 
@@ -773,12 +775,19 @@ void hadc_executor_desired(hadc_ctx_t *ctx, const hadc_lease_t *lease, hadc_desi
     }
     /* Slaves do not own the DHCP default route by default: they reach the network through
      * the master's VIP via the configured backup gateway. Optional slave_sync_wan keeps
-     * the synced lease IP/default route on slaves (and still removes VIPs). */
+     * the synced lease IP on slaves (and still removes VIPs), but the default route still
+     * points at the active master, not at the ISP. */
     if (ctx->role == HADC_ROLE_SLAVE) {
         if (ctx->conf.apply.slave_sync_wan) {
-            /* Keep present/gateway/dns/routes from the synced lease (like master), but no VIPs. */
+            /* Keep present/dns/routes from the synced lease (like master), but no VIPs. */
             if (lease->address.s_addr == 0 || lease->state == HADC_LEASE_NONE)
                 out->present = false;
+            /* Keep the WAN address ready for takeover, but do not install the
+             * ISP default: a slave routes via the active master through the
+             * backup route. Without a known master nexthop, keep the synced
+             * default so the slave stays reachable. */
+            if (!forwarding && out->backup_gateway.s_addr != 0)
+                out->gateway.s_addr = 0;
         } else if (!forwarding) {
             /* Only a plain slave drops the lease default route. A designated
              * master or a node in the post-handoff grace is still forwarding
@@ -814,7 +823,8 @@ void hadc_executor_desired(hadc_ctx_t *ctx, const hadc_lease_t *lease, hadc_desi
         } else if (ctx->conf.apply.slave_sync_wan) {
             out->link_state = 1;
             out->slave_nft_block = false;
-            /* With sync, don't add the old slave backup route; we want the synced default. */
+            /* Keep the synced WAN address; the default route stays on the
+             * slave-only backup route via the active master. */
         } else if (ctx->conf.apply.slave_isolation == HADC_SLAVE_ISO_DOWN) {
             out->link_state = 2;
             out->present = false;
@@ -841,9 +851,6 @@ void hadc_executor_desired(hadc_ctx_t *ctx, const hadc_lease_t *lease, hadc_desi
     out->nat_bypass_mark = steering ? ctx->conf.apply.demote_nat_bypass_mark : 0;
     out->nat_bypass_notrack = steering ? ctx->conf.apply.demote_notrack : false;
     out->vip_hold_suppress = demote_hold && steering;
-    /* For slaves with sync_wan, do not add slave backup route. */
-    if (ctx->role == HADC_ROLE_SLAVE && ctx->conf.apply.slave_sync_wan)
-        out->backup_route = false;
     char canon[8192]; /* 8 ifaces x 16 addrs, worst-case CIDR text */
     canonical_desired(out, canon, sizeof(canon));
     hadc_sha256(canon, strlen(canon), out->config_hash);
