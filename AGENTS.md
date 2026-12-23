@@ -7,6 +7,31 @@
 - Key areas: `src/` (daemon, `src/dhcp/` embedded DHCP client), `include/ha-dhcpc/`, `tests/`, `production/` (node configs/units), design/docs in `HA-DHCPC*.md`.
 - `production/host-router/` contains the local router deployment (systemd unit + shared/local config). `production/routers/` contains OpenWrt router config.
 
+## Build and test
+
+```sh
+make                 # native binary ./ha-dhcpc
+make test            # build and run every host test suite
+make tests_cluster && ./tests_cluster   # one suite
+make clean
+```
+
+The package for OpenWrt lives in `openwrt/Makefile` and is built with the shared SDK
+setup from `../openwrt-controller/deploy/package-lib.sh`:
+
+```sh
+./build-openwrt.sh                 # 25.12.x release SDK
+./build-openwrt.sh --all           # release and snapshot SDKs
+./build-openwrt.sh <sdk-dir>       # explicit SDK
+```
+
+Defaults are `~/src/openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64`
+(release) and `~/src/openwrt-sdk-mediatek-filogic_gcc-15.3.0_musl.Linux-x86_64` (snapshot);
+override with `OWC_SDK_RELEASE`/`OWC_SDK_SNAPSHOT` (or `OPENWRT_SDK`/`OPENWRT_SDK_SNAPSHOT`).
+Publish a built package into the matching tree with `../openwrt-controller/repo-update.sh
+--tree release|snapshot --sign-key ../openwrt-controller/keys/repo.pem <apk>`, or use
+`./deploy-openwrt.sh --no-nodes` to build, publish both trees and sync the served copy.
+
 ## Deployment (use local scripts)
 
 Passwordless sudo is available on this machine. Use the provided deploy scripts instead of ad-hoc install/restart commands.
@@ -21,11 +46,11 @@ Passwordless sudo is available on this machine. Use the provided deploy scripts 
 
 ### OpenWrt router cluster
 
-- Script: `./deploy-openwrt.sh` (builds package with `./build-openwrt.sh`/OpenWrt SDK and deploys via `ssh`/`scp` to cluster nodes as `root@<host>`, installs apk, restarts service).
-- **Graceful deploy flow**: identifies master, enables graceful-restart window, deploys to hosts (slaves then master), then disables; aborts if a single master cannot be identified/enabled to avoid VIP loss.
-- Dry-run (no build/install/restart side effects): `./deploy-openwrt.sh --dry-run`
-- Useful options: `--no-build` (deploy newest existing SDK apk) or pass an explicit `apk-path` (implies `--no-build`). Valgrind is toggled per node via `/etc/ha-dhcpc/valgrind.enabled` (the init script honors it).
-- Requires OpenWrt SDK/toolchain access as configured by `build-openwrt.sh`/`OPENWRT_SDK` and SSH reachability to the configured hosts.
+- Script: `./deploy-openwrt.sh` builds the package for both OpenWrt 25.12.x and snapshot with `./build-openwrt.sh`/the matching SDK, publishes both into the owc package repository (`../openwrt-controller/config/repo`, signed with `keys/repo.pem`, then mirrored to the served `/opt/owc/config/repo`), and upgrades the cluster nodes from that repository via `ssh` (`apk update`, `apk fetch ha-dhcpc`, then `apk add --force-reinstall` on the fetched apk, since apk 3 cannot reinstall an already-installed version from a repository), restarting the service.
+- **Graceful deploy flow**: identifies master, enables graceful-restart window, upgrades hosts (slaves then master), then disables; aborts if a single master cannot be identified/enabled to avoid VIP loss.
+- Dry-run (no build/publish/install/restart side effects): `./deploy-openwrt.sh --dry-run`
+- Useful options: `--no-build` (publish the newest existing SDK packages), `--no-nodes` (publish to the repository only), `--release-apk PATH`/`--snapshot-apk PATH` (use explicit packages), `--release-sdk DIR`/`--snapshot-sdk DIR` (override SDKs). Valgrind is toggled per node via `/etc/ha-dhcpc/valgrind.enabled` (the init script honors it).
+- Requires OpenWrt SDK/toolchain access as configured by `build-openwrt.sh` (`OWC_SDK_RELEASE`/`OWC_SDK_SNAPSHOT`, or `--release-sdk`/`--snapshot-sdk`), the `../openwrt-controller` repository checkout, and SSH reachability to the configured hosts.
 
 ## Guidelines
 

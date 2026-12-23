@@ -1,45 +1,76 @@
 #!/bin/sh
-# Build the ha-dhcpc OpenWrt package with the SDK.
-# Usage: ./build-openwrt.sh [sdk-dir]   (or OPENWRT_SDK=/path/sdk ./build-openwrt.sh)
+# Build the ha-dhcpc OpenWrt package from this source tree with an OpenWrt SDK.
+#
+# Usage: ./build-openwrt.sh [--release|--snapshot|--all] [sdk-dir]
+#        OPENWRT_SDK=/path/sdk ./build-openwrt.sh
+#
+# With no arguments the 25.12.x release SDK is used. --snapshot builds the
+# snapshot SDK and --all builds both, matching the two repository trees.
+# openwrt/Makefile is linked into the SDK as the ha-dhcpc package, so every
+# build uses the current working tree. deploy/package-lib.sh in the
+# openwrt-controller checkout resolves the SDKs (OWC_DIR selects it).
 set -eu
 
-SDK=${1:-${OPENWRT_SDK:-$HOME/src/openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64}}
+REPO=$(cd "$(dirname "$0")" && pwd)
+PKG=ha-dhcpc
+OWC_DIR=${OWC_DIR:-$REPO/../openwrt-controller}
+# shellcheck source=../openwrt-controller/deploy/package-lib.sh
+. "$OWC_DIR/deploy/package-lib.sh"
 
-[ -d "$SDK" ] || { echo "SDK not found: $SDK" >&2; exit 1; }
-[ -f "$SDK/package/ha-dhcpc/Makefile" ] || { echo "package/ha-dhcpc missing in $SDK" >&2; exit 1; }
+TREES=
+SDK=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--release) TREES="$TREES release" ;;
+	--snapshot) TREES="$TREES snapshot" ;;
+	--all) TREES="release snapshot" ;;
+	-h|--help)
+		awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
+		exit 0
+		;;
+	-*) echo "unknown option: $1" >&2; exit 1 ;;
+	*) SDK=$1 ;;
+	esac
+	shift
+done
 
-# u-boot is only needed to build firmware images, not packages, but the SDK
-# probes it for every mediatek board (~90 prereq checks, minutes per build).
-# Hide the feed dir while this package-only build runs; restore afterwards.
-UBOOT=feeds/base_root/package/boot/uboot-mediatek
-UBOOT_OFF=.uboot-mediatek.off
+build_sdk() {
+	sdk=$1
 
-# recover from an interrupted earlier run
-if [ -d "$SDK/$UBOOT_OFF" ] && [ ! -d "$SDK/$UBOOT" ]; then
-	mv "$SDK/$UBOOT_OFF" "$SDK/$UBOOT"
-fi
+	# u-boot is only needed to build firmware images, not packages, but the SDK
+	# probes it for every mediatek board (~90 prereq checks, minutes per build).
+	# Hide the feed dir while this package-only build runs; restore afterwards.
+	UBOOT=feeds/base_root/package/boot/uboot-mediatek
+	UBOOT_OFF=.uboot-mediatek.off
 
-restore() {
-	if [ -d "$SDK/$UBOOT_OFF" ]; then
-		mv "$SDK/$UBOOT_OFF" "$SDK/$UBOOT"
+	# recover from an interrupted earlier run
+	if [ -d "$sdk/$UBOOT_OFF" ] && [ ! -d "$sdk/$UBOOT" ]; then
+		mv "$sdk/$UBOOT_OFF" "$sdk/$UBOOT"
 	fi
+
+	restore() {
+		if [ -d "$sdk/$UBOOT_OFF" ]; then
+			mv "$sdk/$UBOOT_OFF" "$sdk/$UBOOT"
+		fi
+	}
+	if [ -d "$sdk/$UBOOT" ]; then
+		mv "$sdk/$UBOOT" "$sdk/$UBOOT_OFF"
+		trap restore EXIT
+	fi
+
+	owc_build_package "$PKG" "$sdk" "$REPO/openwrt" SRC_DIR="$REPO"
+	status=$?
+
+	restore
+	trap - EXIT
+	return $status
 }
-trap restore EXIT
 
-if [ -d "$SDK/$UBOOT" ]; then
-	mv "$SDK/$UBOOT" "$SDK/$UBOOT_OFF"
+if [ -n "$SDK" ]; then
+	build_sdk "$SDK"
+else
+	[ -n "$TREES" ] || TREES=release
+	for tree in $TREES; do
+		build_sdk "$(owc_sdk "$tree")"
+	done
 fi
-
-if ! grep -q '^CONFIG_PACKAGE_ha-dhcpc=' "$SDK/.config"; then
-	echo "CONFIG_PACKAGE_ha-dhcpc=m" >> "$SDK/.config"
-	(cd "$SDK" && umask 022 && make defconfig > /dev/null)
-fi
-find "$SDK/bin/packages" \( -name 'ha-dhcpc*.apk' -o -name 'ha-dhcpc*.ipk' \) -delete -print
-
-# Force re-prepare so the current source tree is always what gets built.
-rm -rf "$SDK"/build_dir/target-*/ha-dhcpc-* \
-       "$SDK"/staging_dir/target-*/stamp/.ha-dhcpc_installed
-
-( cd "$SDK" && umask 022 && make -j"$(nproc)" package/ha-dhcpc/compile V="${V:-s}" )
-
-find "$SDK/bin/packages" -name 'ha-dhcpc*.apk' -o -name 'ha-dhcpc*.ipk' | sort | tail -1
