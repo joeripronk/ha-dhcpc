@@ -3418,6 +3418,31 @@ static int nft_run(const char *cmd, const char *reason, bool enable)
     return rc;
 }
 
+static bool g_nft_reset_done;
+
+/* Drop takeover scoping left behind by a previous daemon instance. It survives
+ * a process restart by design (the departing master's handoff window), but a
+ * fresh instance has no installed-state memory: a persisted demoting role is
+ * normalized to slave at startup, so nothing continues a hold and any table
+ * already present is stale. Left in place, the netdev egress chains keep
+ * dropping the VIP ARP replies, and the ip output chain the VIP-sourced
+ * traffic, of whatever role this node now serves. The takeover tables are ours
+ * alone, so removing them wholesale is safe; an active hold re-installs what it
+ * needs from the desired state afterwards. Retried on the next apply until it
+ * succeeds. */
+static void takeover_nft_reset(const char *reason)
+{
+    if (g_nft_reset_done)
+        return;
+    /* delete fails for an absent table too, so probe first: absent counts as
+     * clean, only a real delete failure is retried. */
+    int rc_netdev = nft_run("if nft 'list table netdev " HADC_TAKEOVER_NFT_TABLE "' >/dev/null 2>&1; "
+        "then nft 'delete table netdev " HADC_TAKEOVER_NFT_TABLE "'; fi", reason, false);
+    int rc_ip = nft_run("if nft 'list table ip " HADC_TAKEOVER_NFT_TABLE "' >/dev/null 2>&1; "
+        "then nft 'delete table ip " HADC_TAKEOVER_NFT_TABLE "'; fi", reason, false);
+    g_nft_reset_done = (rc_netdev == 0 && rc_ip == 0);
+}
+
 /* setup_phase installs (or replaces) the chains before steering routes are
  * added; the matching teardown_phase call after the routes are removed deletes
  * them. Both phases share the same transition detection, so only the phase
@@ -3436,6 +3461,11 @@ static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired
     demote_hold_signature(installed, sig_old, sizeof(sig_old));
     if (g_nft_valid && !strcmp(sig_new, sig_old))
         return; /* already in this state */
+
+    /* A restarted instance inherits no installed-state memory, so any
+     * leftover table is stale even if a hold is desired right now (the active
+     * path below then reinstalls exactly what it needs). */
+    takeover_nft_reset(reason);
 
     was_active = installed && (installed->vip_hold_suppress || installed->nat_bypass_mark ||
         installed->nat_bypass_notrack);
