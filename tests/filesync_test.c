@@ -465,6 +465,48 @@ static void test_pool_resize(void)
     g_fs.conns[0].fd = -1;
 }
 
+/* A sync root that does not exist on the receiver yet is created while opening
+ * it, but a symlinked component is still refused. */
+static void test_missing_sync_root(const char *dir)
+{
+    hadc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    char root[HADC_PATH_MAX], target[HADC_PATH_MAX], name[HADC_PATH_MAX];
+    snprintf(root, sizeof(root), "%s/new/scripts", dir);
+    snprintf(ctx.conf.filesync.paths[0], HADC_PATH_MAX, "%s/", root);
+    ctx.conf.filesync.n_paths = 1;
+    g_fs.ctx = &ctx;
+
+    snprintf(target, sizeof(target), "%s/notify.sh", root);
+    int fd = open_target_dir(&ctx, target, name, sizeof(name));
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        close(fd);
+    CHECK(strcmp(name, "notify.sh") == 0);
+    struct stat st;
+    CHECK(stat(root, &st) == 0 && S_ISDIR(st.st_mode));
+
+    char link[HADC_PATH_MAX], real[HADC_PATH_MAX];
+    snprintf(real, sizeof(real), "%s/real", dir);
+    snprintf(link, sizeof(link), "%s/link", dir);
+    CHECK(mkdir(real, 0755) == 0);
+    CHECK(symlink(real, link) == 0);
+    snprintf(ctx.conf.filesync.paths[0], HADC_PATH_MAX, "%s/scripts", link);
+    snprintf(target, sizeof(target), "%s/scripts/x.conf", link);
+    fd = open_target_dir(&ctx, target, name, sizeof(name));
+    CHECK(fd < 0);
+    if (fd >= 0)
+        close(fd);
+
+    char p[HADC_PATH_MAX];
+    snprintf(p, sizeof(p), "%s/scripts", root);
+    rmdir(p);
+    snprintf(p, sizeof(p), "%s/new", dir);
+    rmdir(p);
+    rmdir(real);
+    unlink(link);
+}
+
 int main(void)
 {
     g_fs.local = calloc(HFS_MAX_FILES, sizeof(*g_fs.local));
@@ -487,6 +529,7 @@ int main(void)
     test_pipeline(mdir, sdir);
     test_meta_only(dir);
     test_recursive_watch(dir);
+    test_missing_sync_root(dir);
 
     rmdir(dir);
     rmdir(mdir);

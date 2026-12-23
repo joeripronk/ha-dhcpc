@@ -274,10 +274,51 @@ static bool path_allowed(const hadc_ctx_t *ctx, const char *path)
     return false;
 }
 
+/* Open one configured sync root, creating it (and missing parents) when it does
+ * not exist yet. The root comes from our own config, but it is still walked one
+ * component at a time with O_NOFOLLOW so a symlinked component cannot redirect
+ * the tree; a peer-controlled path below it is never followed either. Returns
+ * the directory fd or -1. */
+static int open_sync_root(const char *root)
+{
+    char path[HADC_PATH_MAX];
+    snprintf(path, sizeof(path), "%s", root);
+    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    const char *rel = path;
+    while (*rel) {
+        const char *e = strchr(rel, '/');
+        size_t clen = e ? (size_t)(e - rel) : strlen(rel);
+        if (clen == 0) {
+            rel = e ? e + 1 : rel + clen;
+            continue;
+        }
+        char comp[256];
+        if (clen >= sizeof(comp)) {
+            close(fd);
+            return -1;
+        }
+        memcpy(comp, rel, clen);
+        comp[clen] = '\0';
+        int nfd = openat(fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nfd < 0 && errno == ENOENT) {
+            if (mkdirat(fd, comp, 0755) == 0 || errno == EEXIST)
+                nfd = openat(fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        }
+        close(fd);
+        fd = nfd;
+        if (fd < 0)
+            return -1;
+        rel = e ? e + 1 : rel + clen;
+    }
+    return fd;
+}
+
 /* Open the directory containing `target` inside one of the configured sync
- * roots, creating missing components without following symlinks below the
- * root. The lexical path_allowed() check cannot stop a symlinked directory
- * from redirecting a peer write outside the tree; walking with
+ * roots, creating missing components (including the root itself) without
+ * following symlinks. The lexical path_allowed() check cannot stop a symlinked
+ * directory from redirecting a peer write outside the tree; walking with
  * openat(O_NOFOLLOW) can. On success returns the directory fd and stores the
  * final component in `name`; the caller closes it. */
 static int open_target_dir(const hadc_ctx_t *ctx, const char *target,
@@ -302,7 +343,7 @@ static int open_target_dir(const hadc_ctx_t *ctx, const char *target,
             continue;
         if (dir[rl] != '\0' && dir[rl] != '/')
             continue;
-        int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int fd = open_sync_root(root);
         if (fd < 0)
             continue;
         const char *rel = dir + rl;
