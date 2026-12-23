@@ -3095,11 +3095,15 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
                 fatal = -1;
                 steer_cleanup_failed = true;
             }
-        } else if (prev && prev->steer_via.s_addr) {
-            /* Delete every live split route via a known cluster nexthop,
-             * not just the last desired one: a failed delete or a target
-             * change mid-hold can leave routes via earlier nexthops behind. */
-            if (steering_route_cleanup(ctx, g_sk, rcache, prev, NULL, reason)) {
+        } else {
+            /* Delete every live split route via a known cluster nexthop, not
+             * just the last desired one: a failed delete or a target change
+             * mid-hold can leave routes via earlier nexthops behind, and a
+             * daemon restart during the hold loses prev entirely (a restart
+             * cannot rely on the old applied state to know it was steering).
+             * desired carries the full VIP set from the shared config, so VIP
+             * splits are covered even when the restart resumed as a slave. */
+            if (steering_route_cleanup(ctx, g_sk, rcache, desired, NULL, reason)) {
                 fatal = -1; /* promise rolled back at out:; retry on next audit */
                 steer_cleanup_failed = true;
             }

@@ -94,7 +94,7 @@ cluster:
     $VIP_IF: ["$VIP_CIDR"]
 default_role: master
 dhcp:
-  retention: off
+  retention: "off"
   rediscover_in_retention: false
   request_options: [1, 3, 6, 15, 28]
 apply:

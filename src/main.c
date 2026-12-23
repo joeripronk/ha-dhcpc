@@ -1638,9 +1638,14 @@ int main(int argc, char **argv)
         hadc_dhcpcore_step(ctx);
     }
     hadc_cluster_hb_stop(ctx); /* join the hb thread before cleanup/return */
+    /* A graceful restart keeps the dataplane applied across the restart, so the
+     * external services driven by the notify hook (e.g. named/kea) must keep
+     * running too; stopping them would turn a seamless restart into an outage. */
+    bool graceful_exit = hadc_cluster_graceful_active(ctx);
     hadc_conntrack_shutdown(ctx);
     hadc_filesync_shutdown();
-    hadc_notify_stop(ctx);
+    if (!graceful_exit)
+        hadc_notify_stop(ctx);
     hadc_dhcpcore_stop(ctx);
     hadc_maint_stop(); /* drain pending maintenance/fsync before final cleanup */
     hadc_gwping_stop(ctx);
@@ -1649,7 +1654,7 @@ int main(int argc, char **argv)
     hadc_routing_shutdown(ctx);
     hadc_executor_hooks_stop(); /* join the hook thread last: routing shutdown may
                                  * still enqueue a final hook; in-flight finishes */
-    if (hadc_cluster_graceful_active(ctx))
+    if (graceful_exit)
         hadc_info("graceful restart active: leaving cluster/VIP state applied on exit");
     else
         hadc_executor_clear_slave_isolation(ctx->conf.interface);

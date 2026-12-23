@@ -170,6 +170,11 @@ static inline int hadc_core_action_take(hadc_ctx_t *ctx)
 bool hadc_route_forwarding(const hadc_ctx_t *ctx);
 void hadc_cluster_announce_role(hadc_ctx_t *ctx);
 
+/* Dual-master tie-break: yield to a higher-priority claimant, except during a
+ * graceful-restart window (never move the master role there). Exposed for the
+ * cluster unit test. */
+bool hadc_cluster_should_yield(hadc_ctx_t *ctx, const hadc_member_t *claimant);
+
 /* Serialized maintenance worker (step 3): heavy/IO maintenance (fsync-heavy
  * persist, netlink-heavy executor audit/routing reconcile) runs on a dedicated
  * thread, fed by main-loop dirty/event signals, so a slow netlink dump or disk

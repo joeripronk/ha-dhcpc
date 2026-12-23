@@ -156,6 +156,19 @@ bool hadc_cluster_graceful_active(hadc_ctx_t *ctx)
     return until != 0;
 }
 
+/* Should a master yield to a peer that also claims the master role? Priority
+ * order breaks a dual-master tie, but never during a graceful-restart window:
+ * that window exists to keep the master stable across a deploy, so a restarted
+ * peer's claim must not move the role (plan §4/§11.2). */
+bool hadc_cluster_should_yield(hadc_ctx_t *ctx, const hadc_member_t *claimant)
+{
+    if (!claimant || hadc_cluster_graceful_active(ctx))
+        return false;
+    return claimant->priority > ctx->conf.priority ||
+        (claimant->priority == ctx->conf.priority &&
+         strcmp(claimant->id, ctx->conf.self) < 0);
+}
+
 bool hadc_route_forwarding(const hadc_ctx_t *ctx)
 {
     if (!ctx)
@@ -1341,17 +1354,22 @@ static void udp_ready(hadc_ctx_t *ctx, int fd)
                 bool peer_wins = om && (om->priority > ctx->conf.priority ||
                     (om->priority == ctx->conf.priority &&
                      strcmp(om->id, ctx->conf.self) < 0));
-                if (peer_wins) {
+                if (hadc_cluster_should_yield(ctx, om)) {
                     hadc_warn("cluster: %s also claims master; yielding (its priority %d, "
                               "ours %d)", msg.origin, om->priority, ctx->conf.priority);
                     hadc_cluster_promote(ctx, msg.origin);
                 } else {
-                    hadc_info("cluster: %s also claims master; keeping the role (our priority "
-                              "%d, its %d)", msg.origin, ctx->conf.priority,
-                              om ? om->priority : 0);
+                    if (peer_wins)
+                        hadc_info("cluster: %s also claims master; keeping the role during "
+                                  "graceful restart", msg.origin);
+                    else
+                        hadc_info("cluster: %s also claims master; keeping the role (our priority "
+                                  "%d, its %d)", msg.origin, ctx->conf.priority,
+                                  om ? om->priority : 0);
                     propagate_role(ctx);
                 }
-            } else if (strcmp(msg.master_id, ctx->conf.designated_master) && role_is_master_ready(hadc_role_from_name(msg.role))) {
+            } else if (!hadc_cluster_graceful_active(ctx) &&
+                       strcmp(msg.master_id, ctx->conf.designated_master) && role_is_master_ready(hadc_role_from_name(msg.role))) {
                 const hadc_member_t *cur = member_by_id(ctx, ctx->conf.designated_master);
                 bool take = !master_is_alive(ctx, ctx->conf.designated_master) ||
                     (ctx->conf.cluster.preempt && om &&
@@ -2620,6 +2638,12 @@ int hadc_cluster_startup_decide(hadc_ctx_t *ctx, bool should_be_master)
 {
     char claim[HADC_NODE_ID_MAX];
 
+    /* A graceful window adopted during the listen window suppresses any
+     * promotion: the window exists to keep the master stable across restarts. */
+    if (hadc_cluster_graceful_active(ctx)) {
+        hadc_info("startup: graceful restart active; staying slave");
+        return 0;
+    }
     if (cluster_startup_claim(ctx, claim, sizeof(claim))) {
         HB_LOCK(ctx); /* hb thread snapshots it for the wire under lock */
         snprintf(ctx->conf.designated_master, sizeof(ctx->conf.designated_master), "%s", claim);

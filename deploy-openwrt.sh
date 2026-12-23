@@ -93,6 +93,29 @@ newest_apk() {
 		-printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-
 }
 
+# An interrupted or concurrent build can produce an apk whose daemon payload is
+# empty; publishing that would break every device that later updates from the
+# repository. Extract with the SDK's host apk and require a real binary.
+verify_apk() {
+	tree=$1
+	apkfile=$2
+	sdk=$3
+	tool=$sdk/staging_dir/host/bin/apk
+	if [ ! -x "$tool" ]; then
+		echo "warning: $tree: no host apk in $sdk; cannot verify $(basename "$apkfile")" >&2
+		return 0
+	fi
+	tmp=$(mktemp -d) || return 1
+	"$tool" --allow-untrusted extract --destination "$tmp" --no-chown "$apkfile" >/dev/null 2>&1 || true
+	size=$(stat -c %s "$tmp/usr/bin/ha-dhcpc" 2>/dev/null || echo 0)
+	rm -rf "$tmp"
+	if [ "${size:-0}" -lt 100000 ]; then
+		echo "$tree: $(basename "$apkfile") has no usable ha-dhcpc binary ($size bytes); refusing to publish" >&2
+		return 1
+	fi
+	echo "$tree: verified $(basename "$apkfile") (binary $size bytes)"
+}
+
 build_sdk() {
 	sdk=$1
 	[ -d "$sdk" ] || { echo "SDK not found: $sdk" >&2; return 1; }
@@ -214,6 +237,8 @@ fi
 
 echo "25.12.x: $(basename "$RELEASE_APK")"
 echo "snapshot: $(basename "$SNAPSHOT_APK")"
+verify_apk release "$RELEASE_APK" "$SDK_RELEASE"
+verify_apk snapshot "$SNAPSHOT_APK" "$SDK_SNAPSHOT"
 publish_apk release "$RELEASE_APK"
 publish_apk snapshot "$SNAPSHOT_APK"
 sync_live_repo

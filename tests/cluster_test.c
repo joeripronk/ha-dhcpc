@@ -187,6 +187,25 @@ int main(void)
     if (ctx.role != HADC_ROLE_SLAVE)
         return fail("startup decide changed the role itself");
 
+    /* A peer's master claim must not move the role during a graceful window,
+     * even when it outranks us; outside the window priority decides. */
+    setup(&ctx);
+    ctx.conf.members[1].priority = 20; /* B outranks A (10) */
+    if (!hadc_cluster_should_yield(&ctx, &ctx.conf.members[1]))
+        return fail("higher-priority claimant did not win outside graceful");
+    ctx.graceful_restart_until_ms = realtime_ms() + 100000;
+    if (hadc_cluster_should_yield(&ctx, &ctx.conf.members[1]))
+        return fail("yielded to a claimant during graceful restart");
+    if (hadc_cluster_should_yield(&ctx, NULL))
+        return fail("yielded to an unknown claimant");
+
+    /* A node that adopts a graceful window while listening must not promote. */
+    setup(&ctx);
+    ctx.role = HADC_ROLE_SLAVE;
+    ctx.graceful_restart_until_ms = realtime_ms() + 100000;
+    if (hadc_cluster_startup_decide(&ctx, true) != 0)
+        return fail("startup promoted during graceful restart");
+
     /* A slave whose stale designated_master is itself is not a live master: it
      * must still fail over instead of pinning itself as a zombie slave forever. */
     hook_count = 0;
