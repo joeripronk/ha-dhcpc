@@ -51,6 +51,7 @@ static void monitor_ready(hadc_ctx_t *ctx, int fd);
 static void apply_slave_nft_block(const char *ifname, bool block, const char *reason);
 static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired,
     const hadc_desired_t *prev, const char *reason, bool setup_phase);
+static void takeover_nft_reset(const char *reason);
 static bool route_has_gateway(struct rtnl_route *r, const struct in_addr *gw);
 
 static struct nl_sock *g_sk;
@@ -862,6 +863,7 @@ static hadc_desired_t g_applied;
  * must follow what was actually installed, not the last committed desired. */
 static hadc_desired_t g_nft_installed;
 static bool g_nft_valid;
+static bool g_nft_reset_done;
 static bool g_applied_valid;
 static bool g_applied_ok; /* last apply completed without a fatal error */
 
@@ -3044,7 +3046,18 @@ static int executor_apply_locked(hadc_ctx_t *ctx, const hadc_desired_t *desired,
     /* Install the mark/NOTRACK chains before any steering route: once a split
      * /1 is in place, client packets are forwarded over the fabric, and a
      * tracked/NATed packet there would arrive at the new master already SNATed
-     * and create a conflicting no-source-NAT entry there. */
+     * and create a conflicting no-source-NAT entry there. If a previous
+     * instance left takeover scoping behind, clear its steering routes first:
+     * dropping the chains while those routes still steer would reopen exactly
+     * that window. While a hold is active the routes are wanted, so defer the
+     * reset (a restarted instance is normalized to slave, so the stale case is
+     * the non-steering one) instead of tearing them down on every retry. */
+    if (!g_nft_reset_done && desired->steer_via.s_addr == 0) {
+        if (steering_route_cleanup(ctx, g_sk, rcache, desired, NULL, reason))
+            steer_cleanup_failed = true;
+        else
+            takeover_nft_reset(reason);
+    }
     apply_demote_hold_nft(ctx, desired, prev, reason, true);
 
     /* Seamless takeover steering routes: additive split /1s plus per-VIP-subnet
@@ -3425,7 +3438,20 @@ static int nft_run(const char *cmd, const char *reason, bool enable)
     return rc;
 }
 
-static bool g_nft_reset_done;
+/* Remove one takeover table. Absent counts as clean; any other probe/list or
+ * delete failure stays a failure so the caller retries instead of latching the
+ * reset as done and leaving stale scoping behind. */
+static bool takeover_nft_table_clear(const char *family, const char *reason)
+{
+    char cmd[320];
+
+    snprintf(cmd, sizeof(cmd),
+        "err=$(nft 'list table %s " HADC_TAKEOVER_NFT_TABLE "' 2>&1 >/dev/null); rc=$?; "
+        "if [ $rc -eq 0 ]; then nft 'delete table %s " HADC_TAKEOVER_NFT_TABLE "'; "
+        "elif printf '%%s' \"$err\" | grep -q 'No such file or directory'; then exit 0; "
+        "else printf '%%s\\n' \"$err\" >&2; exit 1; fi", family, family);
+    return nft_run(cmd, reason, true) == 0;
+}
 
 /* Drop takeover scoping left behind by a previous daemon instance. It survives
  * a process restart by design (the departing master's handoff window), but a
@@ -3436,18 +3462,14 @@ static bool g_nft_reset_done;
  * traffic, of whatever role this node now serves. The takeover tables are ours
  * alone, so removing them wholesale is safe; an active hold re-installs what it
  * needs from the desired state afterwards. Retried on the next apply until it
- * succeeds. */
+ * succeeds; a failure also keeps g_nft_valid false because nft_run counts it. */
 static void takeover_nft_reset(const char *reason)
 {
     if (g_nft_reset_done)
         return;
-    /* delete fails for an absent table too, so probe first: absent counts as
-     * clean, only a real delete failure is retried. */
-    int rc_netdev = nft_run("if nft 'list table netdev " HADC_TAKEOVER_NFT_TABLE "' >/dev/null 2>&1; "
-        "then nft 'delete table netdev " HADC_TAKEOVER_NFT_TABLE "'; fi", reason, false);
-    int rc_ip = nft_run("if nft 'list table ip " HADC_TAKEOVER_NFT_TABLE "' >/dev/null 2>&1; "
-        "then nft 'delete table ip " HADC_TAKEOVER_NFT_TABLE "'; fi", reason, false);
-    g_nft_reset_done = (rc_netdev == 0 && rc_ip == 0);
+    bool netdev_ok = takeover_nft_table_clear("netdev", reason);
+    bool ip_ok = takeover_nft_table_clear("ip", reason);
+    g_nft_reset_done = netdev_ok && ip_ok;
 }
 
 /* setup_phase installs (or replaces) the chains before steering routes are
@@ -3468,11 +3490,6 @@ static void apply_demote_hold_nft(hadc_ctx_t *ctx, const hadc_desired_t *desired
     demote_hold_signature(installed, sig_old, sizeof(sig_old));
     if (g_nft_valid && !strcmp(sig_new, sig_old))
         return; /* already in this state */
-
-    /* A restarted instance inherits no installed-state memory, so any
-     * leftover table is stale even if a hold is desired right now (the active
-     * path below then reinstalls exactly what it needs). */
-    takeover_nft_reset(reason);
 
     was_active = installed && (installed->vip_hold_suppress || installed->nat_bypass_mark ||
         installed->nat_bypass_notrack);
