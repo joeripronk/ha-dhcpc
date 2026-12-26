@@ -59,6 +59,10 @@
 #define HADC_CT_APPLY_HASH 16384 /* power of two, >= 2 * pending slots */
 #define HADC_CT_APPLY_ACK_MS 1000
 #define HADC_CT_APPLY_MAX_RETRIES 3
+/* Backoff before retrying a failed ctnl socket open: socket()/bind() blocks
+ * in request_module (usermodehelper) for seconds when the ctnetlink subsystem
+ * module is not loaded; retrying every poll cycle turns that into a stall. */
+#define HADC_CT_CTNL_OPEN_RETRY_MS 5000
 #define HADC_CT_DUMP_EVENT_BUF_MAX 2048 /* overflow aborts the dump and resyncs */
 /* A master's DELETE may be its own local teardown during a handoff, not a
  * global flow end. Keep the replica state this long so a promoting node can
@@ -218,6 +222,8 @@ struct hadc_conntrack {
     bool ctnl_dump_pending;
     bool ctnl_dump_aborted;
     uint64_t ctnl_dump_start_ms;
+    uint64_t ctnl_open_fail_ms;  /* backoff: last failed ctnl socket open */
+    bool ctnl_open_warned;       /* one warning per failure episode */
     uint32_t ctnl_dump_seq;
     uint32_t ctnl_apply_seq;
     hadc_ct_apply_pending_t *apply_pending;
@@ -875,13 +881,11 @@ static void ctnl_close(struct hadc_conntrack *ct)
     ct->dump_event_overflow = false;
     ct_apply_reset(ct);
 }
-static int ctnl_open(struct hadc_conntrack *ct, bool subscribe_events)
+/* Build the ctnl socket without touching ct: socket()/bind() can block for
+ * seconds in request_module when the ctnetlink subsystem module is not loaded,
+ * so the worker calls this outside ct->lock and installs the fd under it. */
+static int ctnl_open_fd(bool subscribe_events, int *out_fd)
 {
-    if(ct->ctnl_fd>=0) {
-        if (ct->ctnl_subscribed == subscribe_events)
-            return 0;
-        ctnl_close(ct);
-    }
     int fd=socket(AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,NETLINK_NETFILTER);
     if(fd<0) return -1;
     uint32_t groups = 0;
@@ -904,6 +908,19 @@ static int ctnl_open(struct hadc_conntrack *ct, bool subscribe_events)
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) != 0)
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))!=0){close(fd);return -1;}
+    *out_fd = fd;
+    return 0;
+}
+static int ctnl_open(struct hadc_conntrack *ct, bool subscribe_events)
+{
+    if(ct->ctnl_fd>=0) {
+        if (ct->ctnl_subscribed == subscribe_events)
+            return 0;
+        ctnl_close(ct);
+    }
+    int fd = -1;
+    if (ctnl_open_fd(subscribe_events, &fd) != 0)
+        return -1;
     ct->ctnl_fd=fd;
     ct->ctnl_subscribed = subscribe_events;
     ct->ctnl_apply_seq = 1;
@@ -1775,6 +1792,15 @@ static void drain_ctnl(struct hadc_conntrack *ct)
                         apply_schedule(ct, ap, (uint64_t)hadc_now_ms() + 100);
                     } else if ((e == EBUSY || e == EAGAIN) && ap->retries < HADC_CT_APPLY_MAX_RETRIES) {
                         apply_schedule(ct, ap, (uint64_t)hadc_now_ms() + 200);
+                    } else if (e == EINVAL && (ap->is_del || !ap->create)) {
+                        /* Kernel rejects the message for an entry that is
+                         * already there: updates of NATed entries (6.18
+                         * answers EINVAL when the stored binding differs from
+                         * the replicated tuple) and deletes of entries that
+                         * are already gone. State converges on the next
+                         * resync; drop quietly instead of warning per entry. */
+                        ct->st.dropped_entries++;
+                        ctnl_release_apply(ct, ap);
                     } else {
                         if (e != EEXIST && e != ENOENT && e != EBUSY) {
                             char desc[256];
@@ -2998,8 +3024,40 @@ static void *conntrack_thread_main(void *arg)
         } else if (ct->ctnl_fd >= 0 && ct->ctnl_subscribed != want_ctnl_events && !ct->ctnl_dump_pending) {
             ctnl_close(ct);
         }
-        if (ct->enabled && ct->ctnl_fd < 0)
-            (void)ctnl_open(ct, want_ctnl_events);
+        if (ct->enabled && ct->ctnl_fd < 0) {
+            /* Open outside ct->lock: socket()/bind() blocks in request_module
+             * for seconds when the ctnetlink subsystem module is missing, and
+             * holding the lock there stalls every ctl status behind it. Back
+             * off after a failure instead of retrying every poll cycle, and
+             * warn once per episode so the missing module is visible. */
+            bool try_open = (now - ct->ctnl_open_fail_ms >= HADC_CT_CTNL_OPEN_RETRY_MS);
+            int new_fd = -1;
+            int open_err = 0;
+            pthread_mutex_unlock(&ct->lock);
+            if (try_open && ctnl_open_fd(want_ctnl_events, &new_fd) != 0)
+                open_err = errno;
+            pthread_mutex_lock(&ct->lock);
+            if (try_open && open_err != 0) {
+                ct->ctnl_open_fail_ms = (uint64_t)hadc_now_ms();
+                if (!ct->ctnl_open_warned) {
+                    ct->ctnl_open_warned = true;
+                    hadc_warn("conntrack: ctnl socket open failed (%d): %s "
+                              "(ctnetlink subsystem module not loaded?)",
+                              open_err, strerror(open_err));
+                }
+            }
+            if (new_fd >= 0) {
+                if (ct->ctnl_fd < 0) {
+                    ct->ctnl_fd = new_fd;
+                    ct->ctnl_subscribed = want_ctnl_events;
+                    ct->ctnl_apply_seq = 1;
+                    ct_apply_reset(ct);
+                    ct->ctnl_open_warned = false;
+                } else {
+                    close(new_fd);
+                }
+            }
+        }
         /* if dump stuck without completion for too long, recover (best-effort) */
         if (ct->ctnl_dump_pending && ct->ctnl_fd >= 0 && ct->ctnl_dump_start_ms > 0 &&
             now - ct->ctnl_dump_start_ms > 30000) {
@@ -3267,6 +3325,38 @@ int hadc_conntrack_init(hadc_ctx_t *ctx)
     return 0;
 }
 
+/* Startup module check: conntrack sync needs the netfilter netlink stack.
+ * A missing module makes every ctnl socket() block for seconds in
+ * request_module (and fail outright when the .ko is absent), which used to
+ * stall the worker's retry loop; load what is missing up front and report
+ * what could not be loaded. */
+static const char *const ct_required_modules[] = {
+    "nfnetlink", "nf_conntrack", "nf_conntrack_netlink",
+};
+
+static bool ct_module_loaded(const char *name)
+{
+    char path[80];
+    snprintf(path, sizeof(path), "/sys/module/%s", name);
+    return access(path, F_OK) == 0;
+}
+
+static void ct_ensure_modules(void)
+{
+    for (size_t i = 0; i < sizeof(ct_required_modules) / sizeof(*ct_required_modules); i++) {
+        const char *m = ct_required_modules[i];
+        if (ct_module_loaded(m))
+            continue;
+        char cmd[96];
+        snprintf(cmd, sizeof(cmd), "modprobe -q %s 2>/dev/null", m);
+        int rc = system(cmd);
+        if (ct_module_loaded(m))
+            hadc_info("conntrack: loaded missing module %s", m);
+        else
+            hadc_err("conntrack: module %s not loaded and modprobe failed (rc=%d)", m, rc);
+    }
+}
+
 int hadc_conntrack_start(hadc_ctx_t *ctx)
 {
     struct hadc_conntrack *ct = ctx ? ctx->conntrack : NULL;
@@ -3277,6 +3367,7 @@ int hadc_conntrack_start(hadc_ctx_t *ctx)
     pthread_mutex_unlock(&ct->lock);
     if (!need)
         return 0;
+    ct_ensure_modules();
     if (pthread_create(&ct->thread, NULL, conntrack_thread_main, ct) != 0) {
         hadc_err("conntrack: failed to start worker thread: %s", strerror(errno));
         return -1;
