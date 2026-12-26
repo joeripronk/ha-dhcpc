@@ -1,7 +1,7 @@
 #!/bin/sh
 # Shared helpers for OpenWrt ha-dhcpc cluster scripts.
 
-: "${CLUSTER_HOSTS:=studeerkamer woonkamer meterkast}"
+: "${CLUSTER_HOSTS:=studeerkamer woonkamer meterkast meterkast2}"
 
 cluster_json_field() {
 	python3 -c 'import json,sys,re

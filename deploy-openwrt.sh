@@ -17,7 +17,7 @@
 # OWC_REPO_SRC, OWC_REPO_KEY, OWC_REPO_PUB and CLUSTER_HOSTS.
 set -eu
 
-HOSTS=${CLUSTER_HOSTS:-"studeerkamer woonkamer meterkast"}   # cluster nodes; deploy order is derived from the detected master
+HOSTS=${CLUSTER_HOSTS:-"studeerkamer woonkamer meterkast meterkast2"}   # cluster nodes; deploy order is derived from the detected master
 DRY_RUN=0
 BUILD=1
 NODES=1
@@ -169,8 +169,8 @@ upgrade_node() {
 	feed=$2
 	if [ -f "$OWC_REPO_PUB" ]; then
 		if ! ssh -o BatchMode=yes -o ConnectTimeout=5 -q "root@$host" 'test -f /etc/apk/keys/owc-repo.pub'; then
-			scp -q -o BatchMode=yes -o ConnectTimeout=5 "$OWC_REPO_PUB" "root@$host:/tmp/owc-repo.pub" || return 1
-			ssh -o BatchMode=yes -o ConnectTimeout=5 -q "root@$host" 'mkdir -p /etc/apk/keys && mv /tmp/owc-repo.pub /etc/apk/keys/owc-repo.pub && chmod 0644 /etc/apk/keys/owc-repo.pub' || return 1
+			# Some nodes ship without sftp-server, so scp fails there; pipe the key over ssh instead.
+			ssh -o BatchMode=yes -o ConnectTimeout=5 -q "root@$host" 'mkdir -p /etc/apk/keys && cat > /etc/apk/keys/owc-repo.pub && chmod 0644 /etc/apk/keys/owc-repo.pub' < "$OWC_REPO_PUB" || return 1
 		fi
 	fi
 	# apk v3 resolves an already-installed version to the installed record, so

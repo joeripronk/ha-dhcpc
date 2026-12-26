@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ha-dhcpc
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=19
+PKG_RELEASE:=20
 PKG_LICENSE:=BSD-3-Clause
 
 # The ha-dhcpc source tree. build-openwrt.sh passes the checkout it runs from
