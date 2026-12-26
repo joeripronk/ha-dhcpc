@@ -7,12 +7,14 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/inet_diag.h>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +52,10 @@
 #endif
 
 #define MAX_FDS 16
+
+/*ctl client reply deadline: the daemon closes after its reply; anything
+ * longer means the main loop is stalled and the operator should see it. */
+#define CTL_CLIENT_TIMEOUT_MS 10000
 
 typedef struct {
     int fd;
@@ -859,7 +865,32 @@ static int ctl_client(const char *conf_path, const char *local_path, const char 
         close(fd);
         return 1;
     }
+    /* The daemon closes the connection after its reply; without a deadline a
+     * stalled main loop would hang this client forever. */
+    long long deadline_ms = hadc_now_ms() + CTL_CLIENT_TIMEOUT_MS;
     for (;;) {
+        long long left = deadline_ms - hadc_now_ms();
+        if (left <= 0) {
+            fprintf(stderr, "ha-dhcpc ctl: timeout after %d ms waiting for daemon reply\n",
+                    CTL_CLIENT_TIMEOUT_MS);
+            close(fd);
+            return 1;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, (int)(left > INT_MAX ? INT_MAX : left));
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "ha-dhcpc ctl: poll: %s\n", strerror(errno));
+            close(fd);
+            return 1;
+        }
+        if (pr == 0) {
+            fprintf(stderr, "ha-dhcpc ctl: timeout after %d ms waiting for daemon reply\n",
+                    CTL_CLIENT_TIMEOUT_MS);
+            close(fd);
+            return 1;
+        }
         ssize_t n = read(fd, reply + total, sizeof(reply) - (size_t)total - 1);
         if (n <= 0)
             break;
